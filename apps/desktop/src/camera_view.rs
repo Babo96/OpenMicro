@@ -10,6 +10,7 @@ use eframe::egui::{
 use om_measure::Calibration;
 
 use crate::app::{OpenMicroApp, Workspace, MAX_ZOOM, MIN_ZOOM};
+use crate::focus_helper::paint_focus_bars;
 use crate::icons::{self, Icon};
 use crate::marking::{format_microns_per_px, CaliperKind, CanvasPending, Tool, ViewTransform};
 use crate::session::SessionStatus;
@@ -347,6 +348,11 @@ impl OpenMicroApp {
             );
         }
 
+        // ---- Focus helper HUD (Solder preset / chrome-free focus mode) -----
+        if image_drawn && (self.is_solder() || self.focus_mode) {
+            self.paint_focus_hud(&painter, rect);
+        }
+
         // ---- Waiting / error states ---------------------------------------
         if !image_drawn {
             let (title, color) = match &self.session.status {
@@ -411,6 +417,50 @@ impl OpenMicroApp {
 
         // ---- Inline label editor for a fresh callout / text ----------------
         self.ui_text_entry(&ctx, tr, rect);
+    }
+
+    /// Compact focus meter HUD (Solder preset / focus mode): history bars,
+    /// smoothed score and peak-hold, top-left over the canvas.
+    fn paint_focus_hud(&self, painter: &Painter, rect: Rect) {
+        let p = self.palette();
+        let chip = Rect::from_min_size(
+            pos2(rect.left() + 16.0, rect.top() + 16.0),
+            vec2(336.0, 38.0),
+        );
+        painter.rect_filled(chip, CornerRadius::same(8), alpha(CHIP_BG, 236));
+        painter.rect_stroke(
+            chip,
+            CornerRadius::same(8),
+            Stroke::new(1.0, alpha(Color32::from_white_alpha(255), 28)),
+            StrokeKind::Inside,
+        );
+        let bars = Rect::from_min_max(
+            pos2(chip.left() + 10.0, chip.top() + 8.0),
+            pos2(chip.left() + 122.0, chip.bottom() - 8.0),
+        );
+        paint_focus_bars(painter, bars, &self.focus, p.accent, alpha(p.text_faint, 40));
+        let has = self.focus.has_data();
+        let score_txt = if has {
+            format!("focus {:.4}", self.focus.smoothed)
+        } else {
+            "focus —".to_string()
+        };
+        painter.text(
+            pos2(bars.right() + 10.0, chip.center().y),
+            Align2::LEFT_CENTER,
+            score_txt,
+            FontId::new(11.5, FontFamily::Monospace),
+            CANVAS_TEXT,
+        );
+        if has {
+            painter.text(
+                pos2(chip.right() - 10.0, chip.center().y),
+                Align2::RIGHT_CENTER,
+                format!("peak {:.4}", self.focus.peak),
+                FontId::new(10.0, FontFamily::Monospace),
+                p.text_faint,
+            );
+        }
     }
 
     fn ui_zoom_cluster(&mut self, ui: &mut Ui, area: Rect, dp: &Palette) {

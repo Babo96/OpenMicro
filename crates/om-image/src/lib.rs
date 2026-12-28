@@ -15,6 +15,7 @@ pub mod decode;
 
 pub use adjust::{apply_adjustments, apply_rgb_gains, ImageAdjustments};
 pub use analysis::{
-    focus_score, histogram, luma, white_balance_gains_from_roi, Histogram, NormalizedRect,
+    focus_score, focus_score_rgba, histogram, luma, white_balance_gains_from_roi, Histogram,
+    NormalizedRect,
 };
 pub use decode::{decode_frame, yuv_to_rgb, DecodedImage, ImageError};

@@ -118,13 +118,24 @@ pub fn histogram(img: &DecodedImage) -> Histogram {
 /// and frame sizes. A flat image scores `0.0`; sharper images score higher.
 /// Images smaller than 3x3 return `0.0`.
 pub fn focus_score(img: &DecodedImage) -> f32 {
-    let w = img.width as usize;
-    let h = img.height as usize;
-    if w < 3 || h < 3 {
+    focus_score_rgba(img.width, img.height, &img.rgba)
+}
+
+/// Tenengrad focus score computed directly from tightly-packed RGBA bytes.
+///
+/// Same metric as [`focus_score`] without requiring a [`DecodedImage`] wrapper,
+/// so live frames can be scored without copying the buffer.
+pub fn focus_score_rgba(width: u32, height: u32, rgba: &[u8]) -> f32 {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 3 || h < 3 || rgba.len() < w * h * 4 {
         return 0.0;
     }
-    let luma = luma_plane(img);
-    let at = |x: usize, y: usize| luma[y * w + x] as f64;
+    let mut luma_buf = vec![0u8; w * h];
+    for (i, px) in rgba[..w * h * 4].chunks_exact(4).enumerate() {
+        luma_buf[i] = luma(px[0], px[1], px[2]);
+    }
+    let at = |x: usize, y: usize| luma_buf[y * w + x] as f64;
     let mut sum = 0.0f64;
     for y in 1..h - 1 {
         for x in 1..w - 1 {

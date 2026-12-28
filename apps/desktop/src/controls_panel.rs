@@ -11,6 +11,7 @@ use om_measure::Verdict;
 
 use crate::app::{OpenMicroApp, RailTab, Workspace};
 use crate::dock::{annotation_type_label, measurement_type_label};
+use crate::focus_helper::{paint_focus_bars, FocusTrend};
 use crate::icons::{self, Icon};
 use crate::marking::{ink_color, CaliperKind, TolMode, Tool};
 use crate::recording::{self, RecordOptions};
@@ -330,6 +331,12 @@ impl OpenMicroApp {
             .on_hover_text(path.display().to_string());
         }
 
+        // ---- Focus helper --------------------------------------------------
+        ui.add_space(12.0);
+        theme::section_label(ui, &p, "Focus helper");
+        ui.add_space(2.0);
+        self.ui_focus_helper(ui);
+
         // ---- Recording (om-encode: hardware-first MP4) ---------------------
         ui.add_space(12.0);
         theme::section_label(ui, &p, "Recording");
@@ -382,6 +389,87 @@ impl OpenMicroApp {
         theme::section_label(ui, &p, "Software adjustments — applied after capture");
         ui.add_space(2.0);
         self.ui_software_adjustments(ui);
+    }
+
+    /// Live focus/sharpness helper (Electroscope-style): 20-sample history
+    /// bars scaled to peak-hold, smoothed score, trend and reset-peak button.
+    fn ui_focus_helper(&mut self, ui: &mut Ui) {
+        let p = self.palette();
+        theme::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let (bars_rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+            paint_focus_bars(
+                ui.painter(),
+                bars_rect,
+                &self.focus,
+                p.accent,
+                alpha(p.text_faint, 40),
+            );
+            ui.add_space(4.0);
+            let has = self.focus.has_data();
+            let score_txt = if has {
+                format!("{:.4}", self.focus.smoothed)
+            } else {
+                "—".to_string()
+            };
+            let peak_txt = if has {
+                format!("{:.4}", self.focus.peak)
+            } else {
+                "—".to_string()
+            };
+            let trend = self.focus.trend();
+            let trend_col = match trend {
+                FocusTrend::Rising => p.success,
+                FocusTrend::Falling => p.warning,
+                FocusTrend::Steady => p.text_faint,
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Score").size(11.0).color(p.text_dim));
+                ui.label(
+                    RichText::new(score_txt)
+                        .size(13.0)
+                        .strong()
+                        .monospace()
+                        .color(p.text),
+                );
+                ui.label(
+                    RichText::new(self.focus.trend_label())
+                        .size(10.0)
+                        .color(trend_col),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let btn = Button::new(
+                        RichText::new("Reset peak")
+                            .size(10.5)
+                            .color(if has { p.text_dim } else { p.text_faint }),
+                    )
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(5);
+                    if ui
+                        .add_enabled(has, btn)
+                        .on_hover_text("Restart the peak-hold reference (bars re-scale around it)")
+                        .clicked()
+                    {
+                        self.focus.reset_peak();
+                    }
+                    ui.label(
+                        RichText::new(format!("peak {peak_txt}"))
+                            .size(10.5)
+                            .monospace()
+                            .color(p.text_faint),
+                    );
+                });
+            });
+            ui.label(
+                RichText::new(
+                    "Turn the focus ring until the bars and score peak — higher is sharper. Relative measure; resets on camera/format change.",
+                )
+                .size(10.5)
+                .color(p.text_faint),
+            );
+        });
     }
 
     /// Recording card: live encoder state while recording, plus codec /

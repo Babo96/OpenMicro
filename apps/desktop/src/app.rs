@@ -7,6 +7,7 @@ use om_core::controls::{ids, ControlValue};
 use om_core::frame::PixelFormat;
 
 use crate::dock::DockTab;
+use crate::focus_helper::FocusHelper;
 use crate::marking::{export_csv, format_microns_per_px, CaliperKind, MarkingState, Tool};
 use crate::recording::{self, RecordOptions};
 use crate::session::{format_fps, CameraSession, SessionStatus};
@@ -186,6 +187,9 @@ pub struct OpenMicroApp {
     hist_key: Option<(u64, u64)>,
     hist_tick: u32,
 
+    /// Live focus/sharpness helper (Electroscope-style meter with peak hold).
+    pub focus: FocusHelper,
+
     /// Logical points per physical pixel, cached each frame from the egui context.
     pub ppp: f32,
 }
@@ -224,6 +228,7 @@ impl OpenMicroApp {
             histogram: None,
             hist_key: None,
             hist_tick: 0,
+            focus: FocusHelper::new(),
             ppp: 1.0,
         }
     }
@@ -314,6 +319,12 @@ impl OpenMicroApp {
                         self.histogram = Some(h);
                     }
                 }
+            }
+
+            // 5. Focus helper: sample the Tenengrad sharpness score at ~5 Hz on
+            // the newest displayed frame (paused while frozen).
+            if !self.frozen && frame.format == PixelFormat::Rgba8 {
+                self.focus.maybe_sample(self.time, &frame);
             }
         }
     }
@@ -589,6 +600,7 @@ impl OpenMicroApp {
                 self.histogram = None;
                 self.hist_key = None;
                 self.hist_tick = 0;
+                self.focus.reset();
                 self.selected_control = None;
                 self.apply_preset_defaults(self.preset);
                 self.preset_touched = false;
@@ -613,6 +625,7 @@ impl OpenMicroApp {
                 self.histogram = None;
                 self.hist_key = None;
                 self.hist_tick = 0;
+                self.focus.reset();
                 let label = self.session.format_summary();
                 self.toast(ToastKind::Info, format!("Live format: {label}"), None);
             }

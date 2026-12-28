@@ -19,6 +19,7 @@ mod calibration_ui;
 mod camera_view;
 mod controls_panel;
 mod dock;
+mod focus_helper;
 mod icons;
 mod marking;
 mod marking_canvas;
