@@ -1,9 +1,38 @@
-//! OpenMicro desktop app — scaffold window (UI implementation in progress).
+//! OpenMicro desktop shell — an egui/eframe instrument UI wired to the fake camera.
+//!
+//! Modules:
+//! - [`app`]: state, per-frame orchestration, shortcuts and actions
+//! - [`session`]: camera lifecycle, frame channel, texture upload, fps, snaps
+//! - [`theme`]: "Darkroom Instrument" tokens and egui styling
+//! - [`top_bar`]: title bar, instrument strip, status bar
+//! - [`controls_panel`]: icon rail, context panel (Capture), inspector
+//! - [`camera_view`]: canvas, pan/zoom, overlays, floating toolbar
+//! - [`dock`]: bottom dock (Measurements, Markings, Layers, History, Processing, Histogram)
+//! - [`widgets`] / [`icons`]: shared custom widgets and vector icons
+
+mod app;
+mod camera_view;
+mod controls_panel;
+mod dock;
+mod icons;
+mod placeholders;
+mod session;
+mod theme;
+mod top_bar;
+mod widgets;
+
+use eframe::egui;
 
 fn main() -> eframe::Result {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_target(false)
+        .compact()
+        .init();
+
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([1024.0, 640.0])
             .with_title("OpenMicro"),
         ..Default::default()
@@ -11,18 +40,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OpenMicro",
         options,
-        Box::new(|_cc| Ok(Box::new(ScaffoldApp::default()))),
+        Box::new(|cc| Ok(Box::new(app::OpenMicroApp::new(cc)))),
     )
-}
-
-#[derive(Default)]
-struct ScaffoldApp;
-
-impl eframe::App for ScaffoldApp {
-    fn update(&mut self, ctx: &eframe::egui::Context, _frame: &mut eframe::Frame) {
-        eframe::egui::CentralPanel::default().show(ctx, |ui| {
-            ui.heading("OpenMicro");
-            ui.label("Scaffold window — camera pipeline and UI are under construction.");
-        });
-    }
 }
