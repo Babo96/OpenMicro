@@ -13,6 +13,10 @@
 //! - [`calibration_ui`]: non-modal calibration window
 //! - [`board_scan`]: Board Scan tile-stitching + two-sided alignment state (UI-independent)
 //! - [`board_scan_ui`]: Board Scan panel and the two-sided alignment window
+//! - [`library`]: board manifests, library index, thumbnails and viewer state
+//! - [`library_ui`]: library panel, gallery, board / image viewers and pairing dialog
+//! - [`settings`]: persisted settings (library folder) under the OS config dir
+//! - [`settings_ui`]: Settings window (library folder, Browse…, Apply)
 //! - [`dock`]: bottom dock (Measurements, Markings, Layers, History, Processing, Histogram)
 //! - [`widgets`] / [`icons`]: shared custom widgets and vector icons
 
@@ -25,11 +29,15 @@ mod controls_panel;
 mod dock;
 mod focus_helper;
 mod icons;
+mod library;
+mod library_ui;
 mod marking;
 mod marking_canvas;
 mod placeholders;
 mod recording;
 mod session;
+mod settings;
+mod settings_ui;
 mod theme;
 mod top_bar;
 mod widgets;

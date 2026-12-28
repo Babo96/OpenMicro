@@ -78,6 +78,11 @@ impl OpenMicroApp {
                             if active { p.text } else { p.text_faint },
                         );
                         if resp.on_hover_text(tip).clicked() {
+                            // Visiting the Library leaves Board Scan mode (tiles
+                            // are kept); F7 enters it again.
+                            if tab == RailTab::Library && self.board_scan.mode_active {
+                                self.board_scan.exit_mode();
+                            }
                             self.rail_tab = tab;
                             self.workspace = Workspace::Live;
                             self.show_left = true;
@@ -145,14 +150,14 @@ impl OpenMicroApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 if self.workspace == Workspace::Analysis {
-                                    self.ui_library_placeholder(ui);
+                                    self.ui_library_panel(ui);
                                 } else {
                                     match self.rail_tab {
                                         RailTab::Capture if self.board_scan.mode_active => {
                                             self.ui_board_scan_panel(ui)
                                         }
                                         RailTab::Capture => self.ui_capture_panel(ui),
-                                        RailTab::Library => self.ui_library_placeholder(ui),
+                                        RailTab::Library => self.ui_library_panel(ui),
                                         RailTab::Layers => self.ui_layers_placeholder(ui),
                                         RailTab::Measures => self.ui_measures_placeholder(ui),
                                         RailTab::History => self.ui_history_placeholder(ui),
@@ -1055,6 +1060,8 @@ impl OpenMicroApp {
                                 ui.set_width(ui.available_width());
                                 if self.workspace == Workspace::Analysis {
                                     self.ui_process_placeholder(ui);
+                                } else if self.library_active() {
+                                    self.ui_library_inspector(ui);
                                 } else {
                                     self.ui_inspector_content(ui);
                                 }
@@ -1649,51 +1656,7 @@ impl OpenMicroApp {
         });
     }
 
-    // -----------------------------------------------------------------------
-    // Placeholder panels (rail tabs + Analysis workspace)
-    // -----------------------------------------------------------------------
-
-    fn ui_library_placeholder(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        ui.add_space(4.0);
-        theme::card(&p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Library — coming soon").size(12.5).strong().color(p.text));
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("A folder tree and session-grouped thumbnail grid will browse snaps and opened files here, with multi-select feeding Stitch / EDF / HDR.")
-                    .size(11.0)
-                    .color(p.text_faint),
-            );
-        });
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(format!("Snaps folder · {}", crate::session::CameraSession::snap_dir().display()))
-                .size(10.5)
-                .monospace()
-                .color(p.text_faint),
-        );
-        ui.add_space(4.0);
-        if let Some(path) = self.last_snap.clone() {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            theme::card(&p).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(RichText::new("Latest snap").size(10.0).strong().color(p.text_faint));
-                ui.label(RichText::new(name).size(12.0).monospace().color(p.text_dim));
-            });
-        } else {
-            ui.label(
-                RichText::new("No snaps yet — press F8 to capture the current frame.")
-                    .size(11.0)
-                    .color(p.text_faint),
-            );
-        }
-    }
 }
-
 
 /// One software adjustment row: label + reset (when changed) + SW chip, then a
 /// slider with an editable numeric field. Returns true when the value changed.

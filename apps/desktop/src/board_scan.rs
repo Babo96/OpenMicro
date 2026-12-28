@@ -16,6 +16,7 @@
 //! UI painting lives in `board_scan_ui.rs`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use om_align::{
     align_sides, apply_manual_pairs, detect_holes, overlay, warp_image, AlignConfig, AlignError,
@@ -29,7 +30,7 @@ use om_stitch::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::session::CameraSession;
+use crate::library::{self, LibraryBoardRef};
 
 /// Long side of the mosaic preview shown in the Board Scan panel.
 pub const PANEL_PREVIEW_MAX_DIM: u32 = 1024;
@@ -454,6 +455,10 @@ pub struct BoardScanState {
     pub mode_active: bool,
     pub auto_capture: bool,
     pub overlap_estimate: Option<OverlapEstimate>,
+    /// Stable id of the board manifest for the current scan session. Created on
+    /// demand when a side is finished / aligned and reset when a fresh scan
+    /// (both sides empty) starts a new tile.
+    pub board_id: Option<String>,
     last_overlap_at: Option<f64>,
     auto: AutoCapture,
 }
@@ -472,9 +477,23 @@ impl BoardScanState {
             mode_active: false,
             auto_capture: false,
             overlap_estimate: None,
+            board_id: None,
             last_overlap_at: None,
             auto: AutoCapture::default(),
         }
+    }
+
+    /// Board id for this scan session, created on demand (`boards_dir` is only
+    /// checked for name collisions).
+    pub fn ensure_board_id(&mut self, boards_dir: &Path) -> String {
+        self.board_id
+            .get_or_insert_with(|| library::new_board_id(boards_dir))
+            .clone()
+    }
+
+    /// `true` when neither side has any tiles.
+    pub fn is_empty(&self) -> bool {
+        self.sides[0].tile_count() == 0 && self.sides[1].tile_count() == 0
     }
 
     pub fn side(&self, side: BoardSide) -> &SideScan {
@@ -515,6 +534,10 @@ impl BoardScanState {
 
     /// Capture the frame as the next tile of the active side.
     pub fn capture_tile(&mut self, frame: &Frame) -> Result<TilePlacement, String> {
+        // A fresh scan (no tiles on either side) starts a new board record.
+        if self.is_empty() {
+            self.board_id = None;
+        }
         let idx = self.active_side.index();
         let res = self.sides[idx].capture(frame);
         let thumb = frame_thumb(frame);
@@ -606,17 +629,27 @@ impl BoardScanState {
     }
 
     /// Render a side's composite, save it as `board_<side>_<slug>.png` in
-    /// `dir`, and mark the side as finished.
+    /// `dir`, and mark the side as finished. (The UI uses the Save-As dialog +
+    /// [`BoardScanState::finish_side_to`]; this slug-named variant is kept for
+    /// tests and non-UI callers.)
+    #[allow(dead_code)]
     pub fn finish_side(&mut self, side: BoardSide, dir: &Path, slug: &str) -> Result<PathBuf, String> {
-        let img = self.side_composite(side)?;
         let path = unique_path(dir, &format!("board_{}_{slug}.png", side.lower()));
+        self.finish_side_to(side, &path)
+    }
+
+    /// Render a side's composite into exactly `path` (parent directories are
+    /// created) and mark the side as finished. No name de-duplication is done —
+    /// this is the path-explicit entry point behind the Save-As dialog.
+    pub fn finish_side_to(&mut self, side: BoardSide, path: &Path) -> Result<PathBuf, String> {
+        let img = self.side_composite(side)?;
         let (w, h) = (img.width, img.height);
         let rgba = img.rgba.clone();
-        save_rgba_png(w, h, rgba, &path)?;
+        save_rgba_png(w, h, rgba, path)?;
         let s = self.side_mut(side);
         s.cache_composite(img);
-        s.finished_path = Some(path.clone());
-        Ok(path)
+        s.finished_path = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 
     /// Recompute the overlap hint from the current live frame (no throttle).
@@ -842,6 +875,10 @@ pub struct ManualPickState {
     /// Back point clicked first and waiting for its front counterpart.
     pub pending_back: Option<[f64; 2]>,
     pub error: Option<String>,
+    /// Zoom / pan of the raw Front pane (manual pick mode).
+    pub front_view: PaneView,
+    /// Zoom / pan of the raw Back pane (manual pick mode, independent).
+    pub back_view: PaneView,
 }
 
 impl ManualPickState {
@@ -947,6 +984,228 @@ impl ManualPickState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Manual-pane view transform (zoom / pan of the raw Front / Back panes)
+// ---------------------------------------------------------------------------
+
+/// Maximum zoom of a manual-pick pane relative to its fit scale.
+pub const PANE_MAX_ZOOM: f32 = 16.0;
+/// Inset (logical px) between the pane edge and the fitted image.
+pub const PANE_PAD: f32 = 6.0;
+/// Pointer travel (logical px) above which a press counts as a pan, not a pick.
+pub const PANE_CLICK_SLOP_PX: f32 = 4.0;
+
+/// Zoom + pan of one raw manual-pick pane. `zoom_rel` is relative to the fit
+/// scale (1.0 = fit, clamped to `1.0..=PANE_MAX_ZOOM`); `pan` is the offset of
+/// the image centre from the pane centre in logical points. Image-space pair
+/// coordinates are never affected — this only changes how the pane is drawn and
+/// how clicks are mapped back to full-resolution coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneView {
+    pub zoom_rel: f32,
+    pub pan: [f32; 2],
+    /// When true the view follows the fit (zoom 1×, pan 0) and ignores the
+    /// stored zoom/pan until the user zooms or pans again.
+    pub fit: bool,
+}
+
+impl Default for PaneView {
+    fn default() -> Self {
+        Self {
+            zoom_rel: 1.0,
+            pan: [0.0, 0.0],
+            fit: true,
+        }
+    }
+}
+
+impl PaneView {
+    /// Fit the whole image in the pane (zoom 1×, centred).
+    pub fn fit() -> Self {
+        Self::default()
+    }
+
+    /// Reset to fit in place.
+    pub fn reset_fit(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Effective zoom (1× while in fit mode).
+    pub fn effective_zoom(&self) -> f32 {
+        if self.fit {
+            1.0
+        } else {
+            pane_clamp_zoom(self.zoom_rel)
+        }
+    }
+
+    /// Effective pan (zero while in fit mode), clamped to the pane.
+    pub fn effective_pan(&self, img_w: u32, img_h: u32, fit_scale: f32) -> [f32; 2] {
+        if self.fit {
+            [0.0, 0.0]
+        } else {
+            pane_clamp_pan(
+                img_w,
+                img_h,
+                fit_scale,
+                pane_clamp_zoom(self.zoom_rel),
+                self.pan,
+            )
+        }
+    }
+}
+
+/// Screen-space placement of a pane image: `screen = origin + image_px * scale`,
+/// where `scale` is logical points per full-resolution image pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneTransform {
+    pub origin: [f32; 2],
+    pub scale: f32,
+}
+
+/// Clamp a zoom factor relative to fit into `1.0..=PANE_MAX_ZOOM`.
+pub fn pane_clamp_zoom(zoom_rel: f32) -> f32 {
+    if zoom_rel.is_finite() {
+        zoom_rel.clamp(1.0, PANE_MAX_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+/// Logical points per full-resolution image pixel at fit scale inside `area_w ×
+/// area_h` (pane size in logical points), leaving [`PANE_PAD`] on each side.
+pub fn pane_fit_scale(area_w: f32, area_h: f32, img_w: u32, img_h: u32) -> f32 {
+    let aw = (area_w - 2.0 * PANE_PAD).max(1.0);
+    let ah = (area_h - 2.0 * PANE_PAD).max(1.0);
+    (aw / img_w.max(1) as f32)
+        .min(ah / img_h.max(1) as f32)
+        .max(1e-4)
+}
+
+/// Clamp `pan` so the zoomed image still covers its fitted footprint: the image
+/// can never be dragged out of the pane. At fit zoom the pan is always zero.
+pub fn pane_clamp_pan(
+    img_w: u32,
+    img_h: u32,
+    fit_scale: f32,
+    zoom_rel: f32,
+    pan: [f32; 2],
+) -> [f32; 2] {
+    let z = pane_clamp_zoom(zoom_rel);
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    // Half of the extra size the image gains when zooming from fit to `z`.
+    let max_x = (iw * fit_scale * (z - 1.0) * 0.5).max(0.0);
+    let max_y = (ih * fit_scale * (z - 1.0) * 0.5).max(0.0);
+    [pan[0].clamp(-max_x, max_x), pan[1].clamp(-max_y, max_y)]
+}
+
+/// Resolve the screen placement of the image for the pane `area` (`[x, y, w,
+/// h]` in logical points), image dimensions and view.
+pub fn pane_transform(area: [f32; 4], img_w: u32, img_h: u32, view: &PaneView) -> PaneTransform {
+    let fit_scale = pane_fit_scale(area[2], area[3], img_w, img_h);
+    let z = view.effective_zoom();
+    let pan = view.effective_pan(img_w, img_h, fit_scale);
+    let scale = fit_scale * z;
+    let cx = area[0] + area[2] * 0.5 + pan[0];
+    let cy = area[1] + area[3] * 0.5 + pan[1];
+    PaneTransform {
+        origin: [
+            cx - img_w.max(1) as f32 * scale * 0.5,
+            cy - img_h.max(1) as f32 * scale * 0.5,
+        ],
+        scale,
+    }
+}
+
+/// Image pixel (continuous full-resolution coordinates) → pane logical point.
+pub fn pane_image_to_screen(t: &PaneTransform, pt: [f64; 2]) -> [f32; 2] {
+    [
+        t.origin[0] + pt[0] as f32 * t.scale,
+        t.origin[1] + pt[1] as f32 * t.scale,
+    ]
+}
+
+/// Pane logical point → image pixel (continuous full-resolution coordinates).
+/// Inverse of [`pane_image_to_screen`]; no clamping or snapping is applied.
+pub fn pane_screen_to_image(t: &PaneTransform, pos: [f32; 2]) -> [f64; 2] {
+    [
+        ((pos[0] - t.origin[0]) / t.scale) as f64,
+        ((pos[1] - t.origin[1]) / t.scale) as f64,
+    ]
+}
+
+/// Zoom by `zoom_factor` about `cursor` (pane logical point), keeping the image
+/// point under the cursor fixed (unless the pan clamp at the image edge binds).
+pub fn pane_zoom_about(
+    area: [f32; 4],
+    img_w: u32,
+    img_h: u32,
+    view: &PaneView,
+    cursor: [f32; 2],
+    zoom_factor: f32,
+) -> PaneView {
+    let fit_scale = pane_fit_scale(area[2], area[3], img_w, img_h);
+    let cur_z = view.effective_zoom();
+    let cur_pan = view.effective_pan(img_w, img_h, fit_scale);
+    let new_z = pane_clamp_zoom(cur_z * if zoom_factor.is_finite() { zoom_factor } else { 1.0 });
+    let cx = area[0] + area[2] * 0.5;
+    let cy = area[1] + area[3] * 0.5;
+    let ratio = new_z / cur_z;
+    let new_pan = [
+        (cursor[0] - cx) - ((cursor[0] - cx) - cur_pan[0]) * ratio,
+        (cursor[1] - cy) - ((cursor[1] - cy) - cur_pan[1]) * ratio,
+    ];
+    let pan = pane_clamp_pan(img_w, img_h, fit_scale, new_z, new_pan);
+    let fit = new_z <= 1.0 + 1e-6 && pan[0] == 0.0 && pan[1] == 0.0;
+    PaneView {
+        zoom_rel: new_z,
+        pan,
+        fit,
+    }
+}
+
+/// Pan by `delta` (logical points), clamped so the image stays in the pane.
+pub fn pane_pan_by(
+    area: [f32; 4],
+    img_w: u32,
+    img_h: u32,
+    view: &PaneView,
+    delta: [f32; 2],
+) -> PaneView {
+    let fit_scale = pane_fit_scale(area[2], area[3], img_w, img_h);
+    let z = view.effective_zoom();
+    let base = view.effective_pan(img_w, img_h, fit_scale);
+    let pan = pane_clamp_pan(
+        img_w,
+        img_h,
+        fit_scale,
+        z,
+        [base[0] + delta[0], base[1] + delta[1]],
+    );
+    let fit = z <= 1.0 + 1e-6 && pan[0] == 0.0 && pan[1] == 0.0;
+    PaneView {
+        zoom_rel: z,
+        pan,
+        fit,
+    }
+}
+
+/// `true` when a press that started at `press_origin` and was released at
+/// `release` moved less than `slop` logical points → treat it as a pick click
+/// rather than a pan drag.
+pub fn is_pick_click(press_origin: [f32; 2], release: [f32; 2], slop: f32) -> bool {
+    let dx = release[0] - press_origin[0];
+    let dy = release[1] - press_origin[1];
+    (dx * dx + dy * dy).sqrt() <= slop.max(0.0)
+}
+
+/// Pick-snap tolerance in full-resolution image pixels for a pane at `scale`
+/// logical points per image pixel: 12 screen points (zoom makes picking finer).
+pub fn pane_snap_tolerance_img(scale: f32) -> f64 {
+    12.0 / scale.max(1e-4) as f64
+}
+
 /// Cache key for the overlay preview (front/back content, transform, opacity).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PreviewKey {
@@ -991,6 +1250,12 @@ pub struct TwoSidedState {
     pub back_source: u64,
     /// Last exported file (shown in the window).
     pub last_export: Option<PathBuf>,
+    /// Library board this window was opened for (Board Scan session or a
+    /// Library board); alignment changes / exports are persisted to its
+    /// manifest.
+    pub library_board: Option<LibraryBoardRef>,
+    /// Bumped whenever the saved alignment (transform / summary) changes.
+    pub alignment_rev: u64,
     preview: Option<AlignImage>,
     preview_valid_key: Option<PreviewKey>,
     /// Downscaled front/back used by every preview rebuild (costly downscale
@@ -1016,6 +1281,8 @@ impl Default for TwoSidedState {
             front_source: u64::MAX,
             back_source: u64::MAX,
             last_export: None,
+            library_board: None,
+            alignment_rev: 0,
             preview: None,
             preview_valid_key: None,
             preview_base: None,
@@ -1040,6 +1307,8 @@ impl TwoSidedState {
             pending_front: None,
             pending_back: None,
             error: None,
+            front_view: PaneView::default(),
+            back_view: PaneView::default(),
         };
         self.transform = Some(MirrorTransform::identity_mirrored(front.width as f64));
         self.front = Some(front);
@@ -1053,6 +1322,53 @@ impl TwoSidedState {
         self.preview_base = None;
         self.front_source = front_source;
         self.back_source = back_source;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
+    }
+
+    /// Preload a saved library alignment (transform + summary) into the
+    /// window. Returns `false` when the saved matrix is invalid.
+    pub fn load_alignment(&mut self, saved: &library::SavedAlignment) -> bool {
+        let Ok(transform) = saved.transform() else {
+            return false;
+        };
+        self.transform = Some(transform);
+        self.summary = Some(AlignSummary {
+            method: saved.method.clone(),
+            confidence: saved.confidence,
+            inliers: saved.inliers,
+            residual_rms_px: saved.residual_rms_px,
+            rotation_deg: saved.rotation_deg,
+            scale: saved.scale,
+            mirrored: saved.mirrored,
+            notes: saved.notes.clone(),
+        });
+        self.result = None;
+        self.status_error = None;
+        self.adjusted = false;
+        self.manual.error = None;
+        self.preview = None;
+        self.preview_valid_key = None;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
+        true
+    }
+
+    /// Current alignment in the manifest shape, if there is one.
+    pub fn library_alignment(&self) -> Option<library::SavedAlignment> {
+        let t = self.transform.as_ref()?;
+        let s = self.summary.as_ref()?;
+        Some(library::SavedAlignment {
+            matrix: t.matrix,
+            rotation_deg: t.rotation_deg,
+            scale: t.scale,
+            translation: [t.matrix[0][2], t.matrix[1][2]],
+            mirrored: t.mirrored,
+            method: s.method.clone(),
+            confidence: s.confidence,
+            inliers: s.inliers,
+            residual_rms_px: s.residual_rms_px,
+            notes: s.notes.clone(),
+            saved_utc: utc_slug(),
+        })
     }
 
     /// True when the stored composites were built from these board generations.
@@ -1086,6 +1402,7 @@ impl TwoSidedState {
         self.status_error = None;
         self.adjusted = false;
         self.manual.error = None;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
     }
 
     /// Run automatic alignment with the requested strategy.
@@ -1107,6 +1424,7 @@ impl TwoSidedState {
                 self.status_error = None;
                 self.adjusted = false;
                 self.manual.error = None;
+                self.alignment_rev = self.alignment_rev.wrapping_add(1);
                 Ok(res)
             }
             Err(e) => {
@@ -1132,6 +1450,7 @@ impl TwoSidedState {
                 self.status_error = None;
                 self.manual.error = None;
                 self.adjusted = false;
+                self.alignment_rev = self.alignment_rev.wrapping_add(1);
                 Ok(res)
             }
             Err(e) => {
@@ -1164,6 +1483,7 @@ impl TwoSidedState {
         let rot = MirrorTransform::from_params(delta_deg, 1.0, (tx, ty), false);
         self.transform = Some(rot.compose(&t));
         self.adjusted = true;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
     }
 
     /// Mirror the aligned back side horizontally about the front image centre.
@@ -1174,6 +1494,7 @@ impl TwoSidedState {
         if let Ok(f) = MirrorTransform::from_matrix([[-1.0, 0.0, w], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) {
             self.transform = Some(f.compose(&t));
             self.adjusted = true;
+            self.alignment_rev = self.alignment_rev.wrapping_add(1);
         }
     }
 
@@ -1262,33 +1583,58 @@ impl TwoSidedState {
     }
 
     /// Full-resolution overlay export: aligned back (tinted cyan) over front.
+    /// (The UI uses [`TwoSidedState::export_overlay_to_path`].)
+    #[allow(dead_code)]
     pub fn export_overlay(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let path = unique_path(dir, &format!("board_overlay_{slug}.png"));
+        self.export_overlay_to_path(&path)
+    }
+
+    /// Overlay export written to exactly `path` (path-explicit entry point
+    /// behind the Save-As dialog). Creates parent directories.
+    pub fn export_overlay_to_path(&mut self, path: &Path) -> Result<PathBuf, String> {
         let (Some(front), Some(back), Some(t)) =
             (&self.front, &self.back, self.transform.as_ref())
         else {
             return Err("No front/back composite or transform yet.".into());
         };
-        let path = unique_path(dir, &format!("board_overlay_{slug}.png"));
-        export_overlay_to(front, back, t, self.opacity, &path)?;
-        self.last_export = Some(path.clone());
-        Ok(path)
+        export_overlay_to(front, back, t, self.opacity, path)?;
+        self.last_export = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 
     /// Full-resolution aligned back in the front frame (transparent elsewhere).
+    /// (The UI uses [`TwoSidedState::export_aligned_back_to_path`].)
+    #[allow(dead_code)]
     pub fn export_aligned_back(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let path = unique_path(dir, &format!("board_back_aligned_{slug}.png"));
+        self.export_aligned_back_to_path(&path)
+    }
+
+    /// Aligned-back export written to exactly `path` (path-explicit entry
+    /// point behind the Save-As dialog). Creates parent directories.
+    pub fn export_aligned_back_to_path(&mut self, path: &Path) -> Result<PathBuf, String> {
         let (Some(front), Some(back), Some(t)) =
             (&self.front, &self.back, self.transform.as_ref())
         else {
             return Err("No front/back composite or transform yet.".into());
         };
-        let path = unique_path(dir, &format!("board_back_aligned_{slug}.png"));
-        export_aligned_back_to(back, t, front.width, front.height, &path)?;
-        self.last_export = Some(path.clone());
-        Ok(path)
+        export_aligned_back_to(back, t, front.width, front.height, path)?;
+        self.last_export = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 
     /// Save the transform + summary as a JSON sidecar.
+    /// (The UI uses [`TwoSidedState::save_alignment_json_to_path`].)
+    #[allow(dead_code)]
     pub fn save_alignment_json(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let path = unique_path(dir, &format!("board_alignment_{slug}.json"));
+        self.save_alignment_json_to_path(&path)
+    }
+
+    /// Alignment JSON sidecar written to exactly `path` (path-explicit entry
+    /// point behind the Save-As dialog). Creates parent directories.
+    pub fn save_alignment_json_to_path(&mut self, path: &Path) -> Result<PathBuf, String> {
         let (Some(front), Some(back), Some(t), Some(summary)) = (
             &self.front,
             &self.back,
@@ -1307,15 +1653,16 @@ impl TwoSidedState {
         };
         let json = serde_json::to_string_pretty(&saved)
             .map_err(|e| format!("could not serialise alignment: {e}"))?;
-        let path = unique_path(dir, &format!("board_alignment_{slug}.json"));
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
         }
-        std::fs::write(&path, json)
+        std::fs::write(path, json)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        self.last_export = Some(path.clone());
-        Ok(path)
+        self.last_export = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 }
 
@@ -1453,9 +1800,59 @@ pub fn build_preview(
     )
 }
 
-/// `~/Pictures/OpenMicro/boards` (falls back below `./OpenMicro`).
+/// Library boards directory (`<library root>/boards`, i.e.
+/// `~/Pictures/OpenMicro/boards` unless `OPENMICRO_LIBRARY_DIR` is set).
 pub fn boards_dir() -> PathBuf {
-    CameraSession::snap_dir().join("boards")
+    library::boards_dir_in(&library::library_root())
+}
+
+static LIBRARY_SOURCE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Unique composite-source token for images prepared from library files (kept
+/// apart from Board Scan side generations so `matches_sources` never confuses
+/// the two).
+pub fn library_source_token() -> u64 {
+    (1u64 << 48) | LIBRARY_SOURCE_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Persist the two-sided window's current alignment on its library board
+/// manifest (or clear the saved alignment when the transform was reset).
+/// `synced_rev` tracks the last `alignment_rev` written. Returns `Ok(true)`
+/// when the manifest was written.
+pub fn sync_alignment_to_library(
+    two: &TwoSidedState,
+    synced_rev: &mut u64,
+) -> Result<bool, String> {
+    let Some(lref) = &two.library_board else {
+        return Ok(false);
+    };
+    if *synced_rev == two.alignment_rev {
+        return Ok(false);
+    }
+    *synced_rev = two.alignment_rev;
+    match two.library_alignment() {
+        Some(saved) => {
+            library::save_alignment_record(&lref.root, &lref.board_id, &saved)?;
+        }
+        None => {
+            library::clear_alignment(&lref.root, &lref.board_id)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Record an export path on the library board manifest the window was opened
+/// for (no-op when not opened for a library board).
+pub fn record_library_export(
+    two: &TwoSidedState,
+    aligned_back_png: Option<&Path>,
+    overlay_png: Option<&Path>,
+) -> Result<bool, String> {
+    let Some(lref) = &two.library_board else {
+        return Ok(false);
+    };
+    library::set_export_paths(&lref.root, &lref.board_id, aligned_back_png, overlay_png)?;
+    Ok(true)
 }
 
 /// UTC timestamp slug `YYYYMMDD_HHMMSS` for exported file names.
@@ -1464,6 +1861,7 @@ pub fn utc_slug() -> String {
 }
 
 /// `dir/name`, or `dir/<stem>_2.<ext>`, `_3`, … when the file already exists.
+#[allow(dead_code)]
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let mut path = dir.join(name);
     if !path.exists() {
@@ -1482,6 +1880,16 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
         if !path.exists() {
             return path;
         }
+    }
+    path
+}
+
+/// Give `path` the extension `ext` (without the dot) when it has none, so a
+/// Save-As dialog result like `my_board` still becomes `my_board.png`.
+pub fn ensure_extension(mut path: PathBuf, ext: &str) -> PathBuf {
+    let ext = ext.trim_start_matches('.');
+    if !ext.is_empty() && path.extension().is_none() {
+        path.set_extension(ext);
     }
     path
 }
@@ -2101,5 +2509,632 @@ mod tests {
         assert_eq!(fit_dims(200, 100, 100), (100, 50));
         assert_eq!(fit_dims(100, 300, 150), (50, 150));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Library glue tests (board manifests)
+    // -----------------------------------------------------------------------
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "om-board-glue-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        dir
+    }
+
+    fn write_test_png(path: &Path, w: u32, h: u32, seed: u8) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut img = image::RgbaImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                (x * 7 + seed as u32) as u8,
+                (y * 5) as u8,
+                seed,
+                255,
+            ]);
+        }
+        img.save(path).unwrap();
+    }
+
+    fn matrix_close(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> bool {
+        a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn board_id_lifecycle_across_sides_and_fresh_scans() {
+        let tmp = temp_root("boardid");
+        let boards = tmp.join("boards");
+        let tiles = synthetic_tiles();
+        let mut st = BoardScanState::new();
+        assert!(st.is_empty());
+        st.board_id = Some("stale-id".into());
+        // First tile of a fresh scan clears any previous board id.
+        st.capture_tile(&tiles[0]).unwrap();
+        assert!(st.board_id.is_none());
+        let id = st.ensure_board_id(&boards);
+        assert!(id.starts_with("board_"), "generated id: {id}");
+        assert_eq!(st.ensure_board_id(&boards), id, "stable once created");
+        // More tiles on the same side and the other side keep the id.
+        st.capture_tile(&tiles[1]).unwrap();
+        st.set_active_side(BoardSide::Back);
+        assert_eq!(st.board_id.as_deref(), Some(id.as_str()));
+        st.capture_tile(&tiles[0]).unwrap();
+        assert_eq!(st.board_id.as_deref(), Some(id.as_str()));
+        // Resetting the back side (emptying the board) and capturing again
+        // starts a fresh board.
+        st.reset_side();
+        assert!(!st.is_empty(), "front tiles still present");
+        st.set_active_side(BoardSide::Front);
+        st.reset_side();
+        assert!(st.is_empty());
+        st.capture_tile(&tiles[0]).unwrap();
+        assert!(st.board_id.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finish_side_upserts_into_library_manifest() {
+        let root = temp_root("finish");
+        let boards = root.join("boards");
+        let tiles = synthetic_tiles();
+        let mut st = BoardScanState::new();
+        let id = st.ensure_board_id(&boards);
+        // Front side: finish -> upsert (this mirrors `board_scan_finish_side`).
+        st.capture_tile(&tiles[0]).unwrap();
+        st.capture_tile(&tiles[1]).unwrap();
+        let front = st.finish_side(BoardSide::Front, &boards, "20260102_030405").unwrap();
+        let (fw, fh) = image::image_dimensions(&front).unwrap();
+        let rec = library::upsert_board_side(&root, &id, BoardSide::Front, &front, fw, fh).unwrap();
+        assert_eq!(rec.front.as_ref().unwrap().path, "boards/board_front_20260102_030405.png");
+        assert_eq!((rec.front.as_ref().unwrap().width, rec.front.as_ref().unwrap().height), (fw, fh));
+        assert!(rec.back.is_none());
+        // Back side: same board id, now both sides are recorded.
+        st.set_active_side(BoardSide::Back);
+        st.capture_tile(&tiles[0]).unwrap();
+        let back = st.finish_side(BoardSide::Back, &boards, "20260102_030405").unwrap();
+        let (bw, bh) = image::image_dimensions(&back).unwrap();
+        let rec = library::upsert_board_side(&root, &id, BoardSide::Back, &back, bw, bh).unwrap();
+        assert_eq!(rec.sides_label(), "Front + Back");
+        assert_eq!(rec.back.as_ref().unwrap().path, "boards/board_back_20260102_030405.png");
+        assert!(rec.alignment.is_none());
+
+        // Library immediately lists the board and hides the side images.
+        let idx = library::scan_library(&root);
+        assert_eq!(idx.boards.len(), 1);
+        assert_eq!(idx.boards[0].id, id);
+        assert_eq!(idx.boards[0].sides_label(), "Front + Back");
+        assert!(idx.images.is_empty(), "side PNGs are referenced by the manifest");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_sided_sync_persists_alignment_and_exports_to_manifest() {
+        let root = temp_root("sync");
+        let id = "board_20261228_120000_ab12";
+        // A manifest with both sides already recorded.
+        write_test_png(&root.join("boards/front.png"), 120, 80, 1);
+        write_test_png(&root.join("boards/back.png"), 120, 80, 9);
+        library::upsert_board_side(&root, id, BoardSide::Front, &root.join("boards/front.png"), 120, 80).unwrap();
+        library::upsert_board_side(&root, id, BoardSide::Back, &root.join("boards/back.png"), 120, 80).unwrap();
+
+        let front = AlignImage::filled(120, 80, [40, 80, 120, 255]).unwrap();
+        let back = AlignImage::filled(120, 80, [20, 60, 100, 255]).unwrap();
+        let mut two = TwoSidedState::default();
+        two.prepare(front, back, library_source_token(), library_source_token());
+        two.library_board = Some(LibraryBoardRef {
+            root: root.clone(),
+            board_id: id.to_string(),
+        });
+        assert!(!two.matches_sources(1, 2), "library source tokens differ from scan generations");
+        let mut synced = two.alignment_rev;
+        // Opening the window does not write anything by itself.
+        assert!(!sync_alignment_to_library(&two, &mut synced).unwrap());
+        assert!(library::load_board_record(&root.join("boards"), id).unwrap().alignment.is_none());
+
+        // Manual alignment -> sync writes the transform + summary.
+        two.manual.front_pts = vec![[10.0, 10.0], [100.0, 15.0], [50.0, 60.0]];
+        two.manual.back_pts = vec![[110.0, 10.0], [20.0, 15.0], [70.0, 60.0]];
+        let res = two.apply_manual().unwrap();
+        assert_eq!(two.library_alignment().unwrap().method, "Manual");
+        assert!(sync_alignment_to_library(&two, &mut synced).unwrap());
+        assert!(!sync_alignment_to_library(&two, &mut synced).unwrap(), "no change -> no write");
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        let al = rec.alignment.as_ref().expect("alignment saved in manifest");
+        assert!(
+            matrix_close(&al.matrix, &two.transform.as_ref().unwrap().matrix),
+            "saved matrix matches the applied transform (JSON round-trips to within 1 ulp)"
+        );
+        assert_eq!(al.method, "Manual");
+        assert_eq!(al.inliers, res.inliers);
+        assert!((al.confidence - res.confidence).abs() < 1e-6);
+        assert!((al.residual_rms_px - res.residual_rms_px).abs() < 1e-9);
+        assert_eq!(
+            al.translation,
+            [
+                two.transform.as_ref().unwrap().matrix[0][2],
+                two.transform.as_ref().unwrap().matrix[1][2]
+            ]
+        );
+        assert!(al.transform().unwrap().matrix == al.matrix);
+
+        // Nudge -> the updated matrix is persisted.
+        two.nudge(0.5, true);
+        assert!(sync_alignment_to_library(&two, &mut synced).unwrap());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert!(
+            matrix_close(
+                &rec.alignment.as_ref().unwrap().matrix,
+                &two.transform.as_ref().unwrap().matrix
+            ),
+            "nudged matrix persisted"
+        );
+        assert!(
+            !matrix_close(
+                &rec.alignment.as_ref().unwrap().matrix,
+                &MirrorTransform::identity_mirrored(120.0).matrix
+            ),
+            "nudge changed the saved matrix"
+        );
+
+        // Exports recorded on the manifest.
+        let aligned = two.export_aligned_back(&root.join("boards"), "20261228_120500").unwrap();
+        let overlay = two.export_overlay(&root.join("boards"), "20261228_120500").unwrap();
+        assert!(record_library_export(&two, Some(&aligned), None).unwrap());
+        assert!(record_library_export(&two, None, Some(&overlay)).unwrap());
+        assert!(two.export_aligned_back(&root.join("boards"), "x").unwrap().is_file());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert_eq!(rec.aligned_back_png.as_deref(), Some("boards/board_back_aligned_20261228_120500.png"));
+        assert_eq!(rec.overlay_png.as_deref(), Some("boards/board_overlay_20261228_120500.png"));
+        assert!(library::resolve_path(&root, rec.aligned_back_png.as_deref().unwrap()).is_file());
+        // Export files are not side images, so the library lists them as images.
+        let idx = library::scan_library(&root);
+        let names: Vec<&str> = idx.images.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"board_back_aligned_20261228_120500.png"));
+        assert!(names.contains(&"board_overlay_20261228_120500.png"));
+        assert!(!names.contains(&"front.png") && !names.contains(&"back.png"));
+
+        // Reset transform -> summary is gone -> manifest alignment cleared.
+        two.reset_transform();
+        assert!(two.library_alignment().is_none());
+        assert!(sync_alignment_to_library(&two, &mut synced).unwrap());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert!(rec.alignment.is_none());
+        assert_eq!(rec.sides_label(), "Front + Back", "sides and exports kept");
+        assert!(rec.overlay_png.is_some());
+
+        // A window not opened for a board writes nothing.
+        let mut orphan = TwoSidedState::default();
+        let mut rev = 0;
+        assert!(!sync_alignment_to_library(&orphan, &mut rev).unwrap());
+        assert!(!record_library_export(&orphan, Some(&aligned), None).unwrap());
+        orphan.library_board = None;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_sided_preloads_saved_library_alignment() {
+        let saved = library::SavedAlignment {
+            matrix: MirrorTransform::from_params(12.0, 1.03, (88.0, -4.0), true).matrix,
+            rotation_deg: 12.0,
+            scale: 1.03,
+            translation: [88.0, -4.0],
+            mirrored: true,
+            method: "Combined".into(),
+            confidence: 0.97,
+            inliers: 11,
+            residual_rms_px: 0.42,
+            notes: vec!["loaded from manifest".into()],
+            saved_utc: "20261228_120000".into(),
+        };
+        let mut two = TwoSidedState::default();
+        two.prepare(
+            AlignImage::filled(120, 80, [1, 2, 3, 255]).unwrap(),
+            AlignImage::filled(120, 80, [4, 5, 6, 255]).unwrap(),
+            library_source_token(),
+            library_source_token(),
+        );
+        assert!(two.summary.is_none());
+        let rev_before = two.alignment_rev;
+        assert!(two.load_alignment(&saved));
+        assert!(two.alignment_rev > rev_before, "loading counts as an alignment change");
+        assert_eq!(two.transform.as_ref().unwrap().matrix, saved.matrix);
+        let s = two.summary.as_ref().unwrap();
+        assert_eq!(s.method, "Combined");
+        assert!((s.confidence - 0.97).abs() < 1e-6);
+        assert_eq!(s.inliers, 11);
+        assert!((s.residual_rms_px - 0.42).abs() < 1e-9);
+        assert_eq!(s.notes, vec!["loaded from manifest".to_string()]);
+        assert!(two.status_line().contains("aligned"));
+        assert!(two.status_error.is_none());
+        // Round-trips back to the manifest shape.
+        let back = two.library_alignment().unwrap();
+        assert_eq!(back.matrix, saved.matrix);
+        assert_eq!(back.method, "Combined");
+        assert_eq!(back.translation, saved.translation);
+        assert!((back.scale - 1.03).abs() < 1e-9);
+        // Invalid (singular) saved matrix is rejected.
+        let bad = library::SavedAlignment {
+            matrix: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ..saved.clone()
+        };
+        let mut other = TwoSidedState::default();
+        other.prepare(
+            AlignImage::filled(40, 40, [1, 2, 3, 255]).unwrap(),
+            AlignImage::filled(40, 40, [4, 5, 6, 255]).unwrap(),
+            1,
+            2,
+        );
+        assert!(!other.load_alignment(&bad));
+        assert!(other.summary.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Save-As (explicit chosen path) helpers
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn finish_side_to_explicit_path_and_manifest_paths() {
+        let root = temp_root("choosepath");
+        let outside = temp_root("chooseoutside");
+        let tiles = synthetic_tiles();
+        let mut st = BoardScanState::new();
+        let id = st.ensure_board_id(&root.join("boards"));
+        st.capture_tile(&tiles[0]).unwrap();
+        st.capture_tile(&tiles[1]).unwrap();
+
+        // Chosen path INSIDE the library root (nested folder, custom name).
+        let chosen = root.join("exports").join("my_front_scan.png");
+        let out = st.finish_side_to(BoardSide::Front, &chosen).unwrap();
+        assert_eq!(out, chosen, "written to exactly the chosen path");
+        assert!(chosen.is_file());
+        assert_eq!(
+            st.side(BoardSide::Front).finished_path.as_deref(),
+            Some(chosen.as_path())
+        );
+        let (cw, ch) = st.side(BoardSide::Front).session.canvas_size();
+        let (w, h) = image::image_dimensions(&chosen).unwrap();
+        assert_eq!((w, h), (cw, ch));
+        let rec = library::upsert_board_side(&root, &id, BoardSide::Front, &chosen, w, h).unwrap();
+        assert_eq!(
+            rec.front.as_ref().unwrap().path,
+            "exports/my_front_scan.png",
+            "inside the library root -> stored relative to root"
+        );
+        assert!(library::resolve_path(&root, &rec.front.as_ref().unwrap().path).is_file());
+
+        // Chosen path OUTSIDE the library root.
+        st.set_active_side(BoardSide::Back);
+        st.capture_tile(&tiles[0]).unwrap();
+        let chosen_back = outside.join("custom folder").join("my_board_back.png");
+        let out_back = st.finish_side_to(BoardSide::Back, &chosen_back).unwrap();
+        assert_eq!(out_back, chosen_back);
+        assert!(chosen_back.is_file(), "parent folders created at the chosen location");
+        let (bw, bh) = image::image_dimensions(&chosen_back).unwrap();
+        let rec =
+            library::upsert_board_side(&root, &id, BoardSide::Back, &chosen_back, bw, bh).unwrap();
+        let stored_back = rec.back.as_ref().unwrap().path.clone();
+        assert!(
+            Path::new(&stored_back).is_absolute(),
+            "outside the library root -> stored absolute: {stored_back}"
+        );
+        assert_eq!(library::resolve_path(&root, &stored_back), library::absolutize(&chosen_back));
+
+        // The Library still shows the board with both chosen files resolvable.
+        let idx = library::scan_library(&root);
+        assert_eq!(idx.boards.len(), 1);
+        let b = &idx.boards[0];
+        assert_eq!(b.sides_label(), "Front + Back");
+        assert!(library::resolve_path(&root, &b.front.as_ref().unwrap().path).is_file());
+        assert!(library::resolve_path(&root, &b.back.as_ref().unwrap().path).is_file());
+        let names: Vec<&str> = idx.images.iter().map(|i| i.name.as_str()).collect();
+        assert!(
+            !names.contains(&"my_front_scan.png"),
+            "the chosen front PNG is referenced as a side image, so it is not listed again: {names:?}"
+        );
+        assert!(!names.contains(&"my_board_back.png"), "file outside the root is not part of the index");
+
+        // The default (dialog-less) helper still keeps the old slug naming and
+        // unique collision suffix.
+        let p1 = st.finish_side(BoardSide::Front, &root.join("boards"), "20260102_030405").unwrap();
+        assert_eq!(p1.file_name().unwrap(), "board_front_20260102_030405.png");
+        assert_eq!(st.side(BoardSide::Front).finished_path.as_deref(), Some(p1.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn two_sided_exports_to_chosen_paths_and_manifest_paths() {
+        let root = temp_root("exports");
+        let outside = temp_root("exports_out");
+        let id = "board_20261228_121500_c0de";
+        write_test_png(&root.join("boards/front.png"), 120, 80, 1);
+        write_test_png(&root.join("boards/back.png"), 120, 80, 9);
+        library::upsert_board_side(&root, id, BoardSide::Front, &root.join("boards/front.png"), 120, 80).unwrap();
+        library::upsert_board_side(&root, id, BoardSide::Back, &root.join("boards/back.png"), 120, 80).unwrap();
+
+        let mut two = TwoSidedState::default();
+        two.prepare(
+            AlignImage::filled(120, 80, [40, 80, 120, 255]).unwrap(),
+            AlignImage::filled(120, 80, [20, 60, 100, 255]).unwrap(),
+            1,
+            2,
+        );
+        two.library_board = Some(LibraryBoardRef {
+            root: root.clone(),
+            board_id: id.to_string(),
+        });
+        two.manual.front_pts = vec![[10.0, 10.0], [100.0, 15.0], [50.0, 60.0]];
+        two.manual.back_pts = vec![[110.0, 10.0], [20.0, 15.0], [70.0, 60.0]];
+        two.apply_manual().unwrap();
+        let mut synced = two.alignment_rev;
+        sync_alignment_to_library(&two, &mut synced).unwrap();
+
+        // Chosen paths: aligned back inside the library root, overlay + JSON
+        // in a user-chosen folder outside it. All with custom names.
+        let aligned = root.join("exports").join("front_frame_back.png");
+        let overlay = outside.join("picked").join("overlay_final.png");
+        let json = outside.join("picked").join("alignment_info.json");
+        assert_eq!(two.export_aligned_back_to_path(&aligned).unwrap(), aligned);
+        assert_eq!(two.export_overlay_to_path(&overlay).unwrap(), overlay);
+        assert_eq!(two.save_alignment_json_to_path(&json).unwrap(), json);
+        assert!(aligned.is_file() && overlay.is_file() && json.is_file());
+        assert_eq!(two.last_export.as_deref(), Some(json.as_path()));
+        assert!(
+            !root.join("exports").join("front_frame_back_2.png").exists(),
+            "explicit path is not renamed or suffixed"
+        );
+        assert_eq!(image::image_dimensions(&aligned).unwrap(), (120, 80));
+        assert_eq!(image::image_dimensions(&overlay).unwrap(), (120, 80));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert!(parsed.get("transform").is_some());
+        assert!(parsed.get("summary").is_some());
+
+        // Manifest records the actual saved paths: relative inside root,
+        // absolute outside.
+        assert!(record_library_export(&two, Some(&aligned), Some(&overlay)).unwrap());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert_eq!(
+            rec.aligned_back_png.as_deref(),
+            Some("exports/front_frame_back.png"),
+            "inside library root -> relative"
+        );
+        let stored_overlay = rec.overlay_png.clone().unwrap();
+        assert!(
+            Path::new(&stored_overlay).is_absolute(),
+            "outside library root -> absolute: {stored_overlay}"
+        );
+        assert_eq!(library::resolve_path(&root, &stored_overlay), library::absolutize(&overlay));
+        assert!(library::resolve_path(&root, &stored_overlay).is_file());
+        assert!(library::resolve_path(&root, rec.aligned_back_png.as_deref().unwrap()).is_file());
+
+        // Library still lists the board; the inside-root export is an image,
+        // the outside overlay is not part of the index, side PNGs are excluded.
+        let idx = library::scan_library(&root);
+        assert_eq!(idx.boards.len(), 1);
+        assert_eq!(idx.boards[0].sides_label(), "Front + Back");
+        let names: Vec<&str> = idx.images.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"front_frame_back.png"));
+        assert!(!names.contains(&"overlay_final.png"));
+        assert!(!names.contains(&"front.png") && !names.contains(&"back.png"));
+
+        // Extension helper: only appends when the chosen name has none.
+        assert_eq!(
+            crate::board_scan::ensure_extension(PathBuf::from("/tmp/x/my_board"), "png"),
+            PathBuf::from("/tmp/x/my_board.png")
+        );
+        assert_eq!(
+            crate::board_scan::ensure_extension(PathBuf::from("/tmp/x/my_board.png"), "png"),
+            PathBuf::from("/tmp/x/my_board.png")
+        );
+        assert_eq!(
+            crate::board_scan::ensure_extension(PathBuf::from("/tmp/x/notes.v2"), "json"),
+            PathBuf::from("/tmp/x/notes.v2"),
+            "existing extension kept"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn pane_view_transform_helpers_and_zoom_snap() {
+        use super::{
+            is_pick_click, pane_clamp_zoom, pane_fit_scale, pane_image_to_screen, pane_pan_by,
+            pane_screen_to_image, pane_snap_tolerance_img, pane_transform, pane_zoom_about,
+            PaneView, PANE_CLICK_SLOP_PX, PANE_MAX_ZOOM,
+        };
+        let area = [0.0, 0.0, 600.0, 400.0];
+        let (iw, ih) = (1200u32, 800u32);
+        let fit = PaneView::fit();
+        let fs = pane_fit_scale(area[2], area[3], iw, ih);
+        let expect_fs = ((600.0 - 12.0) / 1200.0_f32).min((400.0 - 12.0) / 800.0);
+        assert!((fs - expect_fs).abs() < 1e-5, "fit scale: {fs} vs {expect_fs}");
+        assert!(
+            (pane_fit_scale(400.0, 300.0, 100, 1000) - (300.0 - 12.0) / 1000.0).abs() < 1e-5,
+            "fit scale limited by height"
+        );
+        let t0 = pane_transform(area, iw, ih, &fit);
+        assert!((t0.scale - fs).abs() < 1e-6);
+        // Fit centres the image in the pane.
+        assert!((t0.origin[0] - (300.0 - 1200.0 * fs * 0.5)).abs() < 1e-3);
+        assert!((t0.origin[1] - (200.0 - 800.0 * fs * 0.5)).abs() < 1e-3);
+
+        // screen <-> image roundtrip.
+        for p in [[0.0, 0.0], [123.25, 77.5], [1200.0, 800.0]] {
+            let sp = pane_image_to_screen(&t0, p);
+            let back = pane_screen_to_image(&t0, sp);
+            assert!(
+                (back[0] - p[0]).abs() < 1e-2 && (back[1] - p[1]).abs() < 1e-2,
+                "roundtrip {p:?} -> {back:?}"
+            );
+        }
+
+        // Zoom about the cursor keeps the image point under the cursor fixed.
+        let cursor = [332.0, 214.0];
+        let before = pane_screen_to_image(&t0, cursor);
+        let v1 = pane_zoom_about(area, iw, ih, &fit, cursor, 2.5);
+        assert!(!v1.fit && (v1.zoom_rel - 2.5).abs() < 1e-5);
+        let t1 = pane_transform(area, iw, ih, &v1);
+        assert!((t1.scale - fs * 2.5).abs() < 1e-4);
+        let after = pane_screen_to_image(&t1, cursor);
+        assert!(
+            (after[0] - before[0]).abs() < 1e-3 && (after[1] - before[1]).abs() < 1e-3,
+            "cursor anchor moved: {before:?} -> {after:?}"
+        );
+        // A second zoom from the already zoomed view also anchors the cursor.
+        let cursor2 = [410.0, 260.0];
+        let before2 = pane_screen_to_image(&t1, cursor2);
+        let v2 = pane_zoom_about(area, iw, ih, &v1, cursor2, 1.6);
+        let t2 = pane_transform(area, iw, ih, &v2);
+        let after2 = pane_screen_to_image(&t2, cursor2);
+        assert!(
+            (after2[0] - before2[0]).abs() < 1e-3 && (after2[1] - before2[1]).abs() < 1e-3,
+            "second zoom anchor moved: {before2:?} -> {after2:?}"
+        );
+
+        // Zoom clamps to [1x (fit), PANE_MAX_ZOOM].
+        assert_eq!(pane_clamp_zoom(0.2), 1.0);
+        assert_eq!(pane_clamp_zoom(99.0), PANE_MAX_ZOOM);
+        assert_eq!(
+            pane_zoom_about(area, iw, ih, &fit, cursor, 1000.0).zoom_rel,
+            PANE_MAX_ZOOM
+        );
+        let v_out = pane_zoom_about(area, iw, ih, &v1, cursor, 0.001);
+        assert_eq!(v_out.zoom_rel, 1.0);
+        assert_eq!(v_out.pan, [0.0, 0.0]);
+        assert!(v_out.fit, "zooming back to 1x returns to fit");
+
+        // Pan at fit zoom does nothing; zoomed pan is applied and clamped.
+        let panned_fit = pane_pan_by(area, iw, ih, &fit, [120.0, -80.0]);
+        assert_eq!(panned_fit.pan, [0.0, 0.0]);
+        let v4 = pane_zoom_about(area, iw, ih, &fit, [300.0, 200.0], 4.0);
+        let moved = pane_pan_by(area, iw, ih, &v4, [-40.0, 25.0]);
+        assert!(
+            (moved.pan[0] + 40.0).abs() < 1e-3 && (moved.pan[1] - 25.0).abs() < 1e-3,
+            "drag delta pans: {:?}",
+            moved.pan
+        );
+        assert!(!moved.fit);
+        let clamped = pane_pan_by(area, iw, ih, &v4, [10_000.0, -10_000.0]);
+        let fit_w = iw as f32 * fs;
+        let fit_h = ih as f32 * fs;
+        assert!(
+            (clamped.pan[0] - fit_w * (4.0 - 1.0) * 0.5).abs() < 1e-2,
+            "pan x clamped: {:?}",
+            clamped.pan
+        );
+        assert!((clamped.pan[1] + fit_h * (4.0 - 1.0) * 0.5).abs() < 1e-2);
+        // The clamped view still covers the fitted image footprint: the image
+        // can never be lost completely.
+        let tc = pane_transform(area, iw, ih, &clamped);
+        let tl = pane_image_to_screen(&tc, [0.0, 0.0]);
+        let br = pane_image_to_screen(&tc, [iw as f64, ih as f64]);
+        let fit_left = 300.0 - fit_w * 0.5;
+        let fit_top = 200.0 - fit_h * 0.5;
+        assert!(tl[0] <= fit_left + 1e-2 && tl[1] <= fit_top + 1e-2);
+        assert!(br[0] >= fit_left + fit_w - 1e-2 && br[1] >= fit_top + fit_h - 1e-2);
+
+        // Click vs drag threshold (~4 px).
+        assert!(is_pick_click(
+            [100.0, 100.0],
+            [102.0, 102.5],
+            PANE_CLICK_SLOP_PX
+        ));
+        assert!(
+            is_pick_click([100.0, 100.0], [104.0, 100.0], PANE_CLICK_SLOP_PX),
+            "exactly at slop still a click"
+        );
+        assert!(!is_pick_click(
+            [100.0, 100.0],
+            [104.5, 100.0],
+            PANE_CLICK_SLOP_PX
+        ));
+        assert!(!is_pick_click(
+            [100.0, 100.0],
+            [95.0, 100.0],
+            PANE_CLICK_SLOP_PX
+        ));
+
+        // Snap tolerance stays ~12 screen px -> shrinks in image pixels when
+        // zoomed, so high zoom picks the right hole precisely.
+        let holes = vec![
+            om_align::DetectedHole {
+                position: [500.0, 400.0],
+                radius: 6.0,
+                kind: om_align::HoleKind::Via,
+                confidence: 1.0,
+            },
+            om_align::DetectedHole {
+                position: [540.0, 400.0],
+                radius: 6.0,
+                kind: om_align::HoleKind::Via,
+                confidence: 1.0,
+            },
+        ];
+        let t_fit = pane_transform(area, iw, ih, &fit);
+        let click_img = [510.0, 400.0];
+        let sp_fit = pane_image_to_screen(&t_fit, click_img);
+        let raw_fit = pane_screen_to_image(&t_fit, [sp_fit[0], sp_fit[1]]);
+        let tol_fit = pane_snap_tolerance_img(t_fit.scale);
+        assert!((tol_fit - 12.0 / fs as f64).abs() < 1e-4);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw_fit, tol_fit),
+            holes[0].position,
+            "at fit, 10 image px from hole A is inside the ~24 px tolerance"
+        );
+        let v8 = pane_zoom_about(area, iw, ih, &fit, [300.0, 200.0], 8.0);
+        let t8 = pane_transform(area, iw, ih, &v8);
+        assert!((t8.scale - fs * 8.0).abs() < 1e-4);
+        let tol8 = pane_snap_tolerance_img(t8.scale);
+        assert!((tol8 - 12.0 / (fs as f64 * 8.0)).abs() < 1e-4);
+        let sp8 = pane_image_to_screen(&t8, click_img);
+        let raw8 = pane_screen_to_image(&t8, [sp8[0], sp8[1]]);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw8, tol8),
+            raw8,
+            "at 8x the same point is outside the ~3 image px tolerance"
+        );
+        // A click 2 image px from hole B (~8 screen px at 8x) snaps to B.
+        let near_b = [538.0, 400.0];
+        let sp_b = pane_image_to_screen(&t8, near_b);
+        let raw_b = pane_screen_to_image(&t8, [sp_b[0], sp_b[1]]);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw_b, tol8),
+            holes[1].position,
+            "zoomed click snaps to the nearby hole"
+        );
+        // A click right on hole A at 8x still snaps to A.
+        let on_a = pane_image_to_screen(&t8, [500.5, 400.0]);
+        let raw_a = pane_screen_to_image(&t8, [on_a[0], on_a[1]]);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw_a, tol8),
+            holes[0].position
+        );
+
+        // Default view is fit; prepare() resets both pane views; zoom/pan
+        // state lives per pane inside ManualPickState.
+        let def = PaneView::default();
+        assert!(def.fit && def.zoom_rel == 1.0 && def.pan == [0.0, 0.0]);
+        let mut two = TwoSidedState::default();
+        two.manual.front_view = v4;
+        two.manual.back_view = v8;
+        two.prepare(
+            AlignImage::filled(40, 40, [10, 20, 30, 255]).unwrap(),
+            AlignImage::filled(40, 40, [40, 50, 60, 255]).unwrap(),
+            1,
+            2,
+        );
+        assert!(
+            two.manual.front_view.fit && two.manual.back_view.fit,
+            "prepare resets pane views to fit"
+        );
     }
 }

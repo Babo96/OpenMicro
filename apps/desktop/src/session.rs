@@ -728,12 +728,12 @@ impl CameraSession {
         self.started_at.elapsed()
     }
 
-    /// `~/Pictures/OpenMicro` (falls back to `./OpenMicro` if `HOME` is unset).
+    /// Active library folder: snaps, finished board sides, alignment exports
+    /// and recordings are all written under it. Resolved by
+    /// [`crate::library::library_root`]: `OPENMICRO_LIBRARY_DIR` env override >
+    /// persisted Settings library folder > `~/Pictures/OpenMicro`.
     pub fn snap_dir() -> PathBuf {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join("Pictures").join("OpenMicro")
+        crate::library::library_root()
     }
 
     /// Save an RGBA8 frame as `snap_YYYYMMDD_HHMMSS.png` in `dir` (created if needed).
@@ -1095,6 +1095,11 @@ pub(crate) fn utc_stamp() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;
+    utc_stamp_from_secs(secs)
+}
+
+/// `YYYYMMDD_HHMMSS` in UTC for a Unix timestamp in seconds.
+pub(crate) fn utc_stamp_from_secs(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);

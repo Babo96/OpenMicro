@@ -27,6 +27,7 @@ pub enum Icon {
     Highlight,
     Caliper,
     Contrast,
+    Settings,
     PanelLeft,
     PanelRight,
     PanelBottom,
@@ -233,6 +234,18 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke_w
             }
             pts.push((8.0, 13.4));
             fill_poly(&pts);
+        }
+        Icon::Settings => {
+            // Gear: outer ring + eight teeth + centre hole.
+            circle(8.0, 8.0, 4.2);
+            circle(8.0, 8.0, 1.7);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::TAU / 8.0;
+                line(
+                    (8.0 + 4.2 * a.cos(), 8.0 + 4.2 * a.sin()),
+                    (8.0 + 6.5 * a.cos(), 8.0 + 6.5 * a.sin()),
+                );
+            }
         }
         Icon::PanelLeft => {
             rrect(1.8, 2.8, 14.2, 13.2, 1.8);
