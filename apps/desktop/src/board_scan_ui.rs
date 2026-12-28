@@ -7,6 +7,8 @@ use eframe::egui::{
     FontFamily, FontId, Layout, Painter, Rect, Response, RichText, Sense, Slider, Stroke,
     StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
+use std::path::Path;
+
 use om_align::AlignMethod;
 
 use crate::app::{OpenMicroApp, Preset, RailTab, Workspace};
@@ -325,11 +327,42 @@ impl OpenMicroApp {
         let dir = boards_dir();
         let slug = utc_slug();
         match self.board_scan.finish_side(side, &dir, &slug) {
-            Ok(path) => self.toast(
-                ToastKind::Success,
-                format!("{} side saved", side.label()),
-                Some(path.display().to_string()),
-            ),
+            Ok(path) => {
+                self.toast(
+                    ToastKind::Success,
+                    format!("{} side saved", side.label()),
+                    Some(path.display().to_string()),
+                );
+                // Register the PNG on the scan session's board manifest so the
+                // Library immediately lists the board with this side.
+                let root = dir
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| dir.clone());
+                let board_id = self.board_scan.ensure_board_id(&dir);
+                match image::image_dimensions(&path) {
+                    Ok((w, h)) => {
+                        match crate::library::upsert_board_side(&root, &board_id, side, &path, w, h)
+                        {
+                            Ok(_) => {
+                                self.library.mark_dirty();
+                                self.library.refresh_open_board();
+                            }
+                            Err(e) => {
+                                tracing::warn!("could not update board manifest {board_id}: {e}");
+                                self.toast(
+                                    ToastKind::Warning,
+                                    "Saved, but the Library board could not be updated",
+                                    Some(e),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("could not read saved side dimensions: {e}");
+                    }
+                }
+            }
             Err(msg) => self.toast(
                 ToastKind::Error,
                 format!("Could not save the {} side", side.label().to_lowercase()),
@@ -388,9 +421,128 @@ impl OpenMicroApp {
             self.two_sided.prepare(front, back, fg, bg);
             self.board_scan_ui.invalidate_two_sided();
         }
+        // Persist alignment changes on this scan session's board manifest.
+        let dir = boards_dir();
+        let root = dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.clone());
+        let board_id = self.board_scan.ensure_board_id(&dir);
+        self.two_sided.library_board = Some(crate::library::LibraryBoardRef { root, board_id });
+        self.two_sided_library_synced_rev = self.two_sided.alignment_rev;
         self.two_sided.open = true;
         self.two_sided_pending = None;
         self.two_sided_spinner_shown = false;
+    }
+
+    /// Open the two-sided alignment window for a Library board: load its front
+    /// and back PNGs from disk, preload any saved alignment and remember the
+    /// board so changes are written back to its manifest.
+    pub fn open_two_sided_for_board(&mut self, board_id: &str) {
+        let root = self.library.root.clone();
+        let record = self
+            .library
+            .index
+            .find_board(board_id)
+            .cloned()
+            .or_else(|| {
+                crate::library::load_board_record(&crate::library::boards_dir_in(&root), board_id)
+                    .ok()
+            });
+        let Some(record) = record else {
+            self.toast(
+                ToastKind::Warning,
+                "Board manifest not found",
+                Some(format!("Could not read the manifest for {board_id}.")),
+            );
+            return;
+        };
+        let (Some(front_img), Some(back_img)) = (&record.front, &record.back) else {
+            self.toast(
+                ToastKind::Warning,
+                "Both sides are needed to align",
+                Some("This board needs a front and a back image.".into()),
+            );
+            return;
+        };
+        let front_path = crate::library::resolve_path(&root, &front_img.path);
+        let back_path = crate::library::resolve_path(&root, &back_img.path);
+        let front = match crate::library::decode_preview(&front_path, u32::MAX) {
+            Ok(pv) => pv,
+            Err(e) => {
+                self.toast(
+                    ToastKind::Error,
+                    "Could not load the front side",
+                    Some(e),
+                );
+                return;
+            }
+        };
+        let back = match crate::library::decode_preview(&back_path, u32::MAX) {
+            Ok(pv) => pv,
+            Err(e) => {
+                self.toast(ToastKind::Error, "Could not load the back side", Some(e));
+                return;
+            }
+        };
+        let front = match om_align::RgbaImage::from_rgba(front.width, front.height, front.rgba) {
+            Ok(i) => i,
+            Err(e) => {
+                self.toast(ToastKind::Error, "Front image is invalid", Some(e.to_string()));
+                return;
+            }
+        };
+        let back = match om_align::RgbaImage::from_rgba(back.width, back.height, back.rgba) {
+            Ok(i) => i,
+            Err(e) => {
+                self.toast(ToastKind::Error, "Back image is invalid", Some(e.to_string()));
+                return;
+            }
+        };
+        let fg = crate::board_scan::library_source_token();
+        let bg = crate::board_scan::library_source_token();
+        self.two_sided.prepare(front, back, fg, bg);
+        if let Some(saved) = &record.alignment {
+            if self.two_sided.load_alignment(saved) {
+                self.two_sided.opacity = 0.5;
+            } else {
+                tracing::warn!(board = %record.id, "saved alignment transform is invalid; starting unaligned");
+            }
+        }
+        self.two_sided.library_board = Some(crate::library::LibraryBoardRef {
+            root,
+            board_id: record.id.clone(),
+        });
+        self.two_sided.open = true;
+        self.two_sided_pending = None;
+        self.two_sided_spinner_shown = false;
+        self.two_sided_library_synced_rev = self.two_sided.alignment_rev;
+        self.board_scan_ui.invalidate_two_sided();
+    }
+
+    /// Persist alignment changes made in the two-sided window to its library
+    /// board manifest (no-op when not opened for a board or nothing changed).
+    fn sync_two_sided_library(&mut self) {
+        match crate::board_scan::sync_alignment_to_library(
+            &self.two_sided,
+            &mut self.two_sided_library_synced_rev,
+        ) {
+            Ok(true) => {
+                self.library.refresh_open_board();
+                self.library.mark_dirty();
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("could not save alignment to the board manifest: {e}");
+            }
+        }
+    }
+
+    /// Called when the two-sided window transitions from open to closed: pick
+    /// up any manifest changes in the board viewer.
+    fn on_two_sided_closed(&mut self) {
+        self.library.refresh_open_board();
+        self.library.mark_dirty();
     }
 
     // -----------------------------------------------------------------------
@@ -749,6 +901,10 @@ impl OpenMicroApp {
     /// Run the pending auto-align request (after one frame of spinner) and
     /// draw the window when open.
     pub fn ui_two_sided_window(&mut self, ctx: &Context) {
+        if self.two_sided_was_open && !self.two_sided.open {
+            self.on_two_sided_closed();
+        }
+        self.two_sided_was_open = self.two_sided.open;
         if let Some(method) = self.two_sided_pending {
             if self.two_sided_spinner_shown {
                 self.two_sided_pending = None;
@@ -775,24 +931,25 @@ impl OpenMicroApp {
                 ctx.request_repaint();
             }
         }
-        if !self.two_sided.open {
-            return;
+        if self.two_sided.open {
+            let p = self.palette();
+            let mut open = true;
+            egui::Window::new("Two-sided alignment — Front ↔ Back")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([1100.0, 780.0])
+                .min_size([900.0, 600.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    self.ui_two_sided_content(ui, &p, ctx);
+                });
+            if !open {
+                self.two_sided.open = false;
+            }
         }
-        let p = self.palette();
-        let mut open = true;
-        egui::Window::new("Two-sided alignment — Front ↔ Back")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size([1100.0, 780.0])
-            .min_size([900.0, 600.0])
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                self.ui_two_sided_content(ui, &p, ctx);
-            });
-        if !open {
-            self.two_sided.open = false;
-        }
+        // Auto/manual/nudge/reset in this frame -> write the manifest.
+        self.sync_two_sided_library();
     }
 
     fn ui_two_sided_content(&mut self, ui: &mut Ui, p: &Palette, ctx: &Context) {
@@ -1052,11 +1209,22 @@ impl OpenMicroApp {
                 let dir = boards_dir();
                 let slug = utc_slug();
                 match self.two_sided.export_aligned_back(&dir, &slug) {
-                    Ok(path) => self.toast(
-                        ToastKind::Success,
-                        "Aligned back exported",
-                        Some(path.display().to_string()),
-                    ),
+                    Ok(path) => {
+                        if let Err(e) = crate::board_scan::record_library_export(
+                            &self.two_sided,
+                            Some(&path),
+                            None,
+                        ) {
+                            tracing::warn!("could not record export in the board manifest: {e}");
+                        }
+                        self.library.refresh_open_board();
+                        self.library.mark_dirty();
+                        self.toast(
+                            ToastKind::Success,
+                            "Aligned back exported",
+                            Some(path.display().to_string()),
+                        );
+                    }
                     Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
                 }
             }
@@ -1067,11 +1235,22 @@ impl OpenMicroApp {
                 let dir = boards_dir();
                 let slug = utc_slug();
                 match self.two_sided.export_overlay(&dir, &slug) {
-                    Ok(path) => self.toast(
-                        ToastKind::Success,
-                        "Overlay exported",
-                        Some(path.display().to_string()),
-                    ),
+                    Ok(path) => {
+                        if let Err(e) = crate::board_scan::record_library_export(
+                            &self.two_sided,
+                            None,
+                            Some(&path),
+                        ) {
+                            tracing::warn!("could not record export in the board manifest: {e}");
+                        }
+                        self.library.refresh_open_board();
+                        self.library.mark_dirty();
+                        self.toast(
+                            ToastKind::Success,
+                            "Overlay exported",
+                            Some(path.display().to_string()),
+                        );
+                    }
                     Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
                 }
             }

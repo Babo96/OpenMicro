@@ -16,6 +16,7 @@
 //! UI painting lives in `board_scan_ui.rs`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use om_align::{
     align_sides, apply_manual_pairs, detect_holes, overlay, warp_image, AlignConfig, AlignError,
@@ -29,7 +30,7 @@ use om_stitch::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::session::CameraSession;
+use crate::library::{self, LibraryBoardRef};
 
 /// Long side of the mosaic preview shown in the Board Scan panel.
 pub const PANEL_PREVIEW_MAX_DIM: u32 = 1024;
@@ -454,6 +455,10 @@ pub struct BoardScanState {
     pub mode_active: bool,
     pub auto_capture: bool,
     pub overlap_estimate: Option<OverlapEstimate>,
+    /// Stable id of the board manifest for the current scan session. Created on
+    /// demand when a side is finished / aligned and reset when a fresh scan
+    /// (both sides empty) starts a new tile.
+    pub board_id: Option<String>,
     last_overlap_at: Option<f64>,
     auto: AutoCapture,
 }
@@ -472,9 +477,23 @@ impl BoardScanState {
             mode_active: false,
             auto_capture: false,
             overlap_estimate: None,
+            board_id: None,
             last_overlap_at: None,
             auto: AutoCapture::default(),
         }
+    }
+
+    /// Board id for this scan session, created on demand (`boards_dir` is only
+    /// checked for name collisions).
+    pub fn ensure_board_id(&mut self, boards_dir: &Path) -> String {
+        self.board_id
+            .get_or_insert_with(|| library::new_board_id(boards_dir))
+            .clone()
+    }
+
+    /// `true` when neither side has any tiles.
+    pub fn is_empty(&self) -> bool {
+        self.sides[0].tile_count() == 0 && self.sides[1].tile_count() == 0
     }
 
     pub fn side(&self, side: BoardSide) -> &SideScan {
@@ -515,6 +534,10 @@ impl BoardScanState {
 
     /// Capture the frame as the next tile of the active side.
     pub fn capture_tile(&mut self, frame: &Frame) -> Result<TilePlacement, String> {
+        // A fresh scan (no tiles on either side) starts a new board record.
+        if self.is_empty() {
+            self.board_id = None;
+        }
         let idx = self.active_side.index();
         let res = self.sides[idx].capture(frame);
         let thumb = frame_thumb(frame);
@@ -991,6 +1014,12 @@ pub struct TwoSidedState {
     pub back_source: u64,
     /// Last exported file (shown in the window).
     pub last_export: Option<PathBuf>,
+    /// Library board this window was opened for (Board Scan session or a
+    /// Library board); alignment changes / exports are persisted to its
+    /// manifest.
+    pub library_board: Option<LibraryBoardRef>,
+    /// Bumped whenever the saved alignment (transform / summary) changes.
+    pub alignment_rev: u64,
     preview: Option<AlignImage>,
     preview_valid_key: Option<PreviewKey>,
     /// Downscaled front/back used by every preview rebuild (costly downscale
@@ -1016,6 +1045,8 @@ impl Default for TwoSidedState {
             front_source: u64::MAX,
             back_source: u64::MAX,
             last_export: None,
+            library_board: None,
+            alignment_rev: 0,
             preview: None,
             preview_valid_key: None,
             preview_base: None,
@@ -1053,6 +1084,53 @@ impl TwoSidedState {
         self.preview_base = None;
         self.front_source = front_source;
         self.back_source = back_source;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
+    }
+
+    /// Preload a saved library alignment (transform + summary) into the
+    /// window. Returns `false` when the saved matrix is invalid.
+    pub fn load_alignment(&mut self, saved: &library::SavedAlignment) -> bool {
+        let Ok(transform) = saved.transform() else {
+            return false;
+        };
+        self.transform = Some(transform);
+        self.summary = Some(AlignSummary {
+            method: saved.method.clone(),
+            confidence: saved.confidence,
+            inliers: saved.inliers,
+            residual_rms_px: saved.residual_rms_px,
+            rotation_deg: saved.rotation_deg,
+            scale: saved.scale,
+            mirrored: saved.mirrored,
+            notes: saved.notes.clone(),
+        });
+        self.result = None;
+        self.status_error = None;
+        self.adjusted = false;
+        self.manual.error = None;
+        self.preview = None;
+        self.preview_valid_key = None;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
+        true
+    }
+
+    /// Current alignment in the manifest shape, if there is one.
+    pub fn library_alignment(&self) -> Option<library::SavedAlignment> {
+        let t = self.transform.as_ref()?;
+        let s = self.summary.as_ref()?;
+        Some(library::SavedAlignment {
+            matrix: t.matrix,
+            rotation_deg: t.rotation_deg,
+            scale: t.scale,
+            translation: [t.matrix[0][2], t.matrix[1][2]],
+            mirrored: t.mirrored,
+            method: s.method.clone(),
+            confidence: s.confidence,
+            inliers: s.inliers,
+            residual_rms_px: s.residual_rms_px,
+            notes: s.notes.clone(),
+            saved_utc: utc_slug(),
+        })
     }
 
     /// True when the stored composites were built from these board generations.
@@ -1086,6 +1164,7 @@ impl TwoSidedState {
         self.status_error = None;
         self.adjusted = false;
         self.manual.error = None;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
     }
 
     /// Run automatic alignment with the requested strategy.
@@ -1107,6 +1186,7 @@ impl TwoSidedState {
                 self.status_error = None;
                 self.adjusted = false;
                 self.manual.error = None;
+                self.alignment_rev = self.alignment_rev.wrapping_add(1);
                 Ok(res)
             }
             Err(e) => {
@@ -1132,6 +1212,7 @@ impl TwoSidedState {
                 self.status_error = None;
                 self.manual.error = None;
                 self.adjusted = false;
+                self.alignment_rev = self.alignment_rev.wrapping_add(1);
                 Ok(res)
             }
             Err(e) => {
@@ -1164,6 +1245,7 @@ impl TwoSidedState {
         let rot = MirrorTransform::from_params(delta_deg, 1.0, (tx, ty), false);
         self.transform = Some(rot.compose(&t));
         self.adjusted = true;
+        self.alignment_rev = self.alignment_rev.wrapping_add(1);
     }
 
     /// Mirror the aligned back side horizontally about the front image centre.
@@ -1174,6 +1256,7 @@ impl TwoSidedState {
         if let Ok(f) = MirrorTransform::from_matrix([[-1.0, 0.0, w], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) {
             self.transform = Some(f.compose(&t));
             self.adjusted = true;
+            self.alignment_rev = self.alignment_rev.wrapping_add(1);
         }
     }
 
@@ -1453,9 +1536,59 @@ pub fn build_preview(
     )
 }
 
-/// `~/Pictures/OpenMicro/boards` (falls back below `./OpenMicro`).
+/// Library boards directory (`<library root>/boards`, i.e.
+/// `~/Pictures/OpenMicro/boards` unless `OPENMICRO_LIBRARY_DIR` is set).
 pub fn boards_dir() -> PathBuf {
-    CameraSession::snap_dir().join("boards")
+    library::boards_dir_in(&library::library_root())
+}
+
+static LIBRARY_SOURCE_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Unique composite-source token for images prepared from library files (kept
+/// apart from Board Scan side generations so `matches_sources` never confuses
+/// the two).
+pub fn library_source_token() -> u64 {
+    (1u64 << 48) | LIBRARY_SOURCE_TOKEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Persist the two-sided window's current alignment on its library board
+/// manifest (or clear the saved alignment when the transform was reset).
+/// `synced_rev` tracks the last `alignment_rev` written. Returns `Ok(true)`
+/// when the manifest was written.
+pub fn sync_alignment_to_library(
+    two: &TwoSidedState,
+    synced_rev: &mut u64,
+) -> Result<bool, String> {
+    let Some(lref) = &two.library_board else {
+        return Ok(false);
+    };
+    if *synced_rev == two.alignment_rev {
+        return Ok(false);
+    }
+    *synced_rev = two.alignment_rev;
+    match two.library_alignment() {
+        Some(saved) => {
+            library::save_alignment_record(&lref.root, &lref.board_id, &saved)?;
+        }
+        None => {
+            library::clear_alignment(&lref.root, &lref.board_id)?;
+        }
+    }
+    Ok(true)
+}
+
+/// Record an export path on the library board manifest the window was opened
+/// for (no-op when not opened for a library board).
+pub fn record_library_export(
+    two: &TwoSidedState,
+    aligned_back_png: Option<&Path>,
+    overlay_png: Option<&Path>,
+) -> Result<bool, String> {
+    let Some(lref) = &two.library_board else {
+        return Ok(false);
+    };
+    library::set_export_paths(&lref.root, &lref.board_id, aligned_back_png, overlay_png)?;
+    Ok(true)
 }
 
 /// UTC timestamp slug `YYYYMMDD_HHMMSS` for exported file names.
@@ -2101,5 +2234,270 @@ mod tests {
         assert_eq!(fit_dims(200, 100, 100), (100, 50));
         assert_eq!(fit_dims(100, 300, 150), (50, 150));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -----------------------------------------------------------------------
+    // Library glue tests (board manifests)
+    // -----------------------------------------------------------------------
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "om-board-glue-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("boards")).unwrap();
+        dir
+    }
+
+    fn write_test_png(path: &Path, w: u32, h: u32, seed: u8) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let mut img = image::RgbaImage::new(w, h);
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            *px = image::Rgba([
+                (x * 7 + seed as u32) as u8,
+                (y * 5) as u8,
+                seed,
+                255,
+            ]);
+        }
+        img.save(path).unwrap();
+    }
+
+    fn matrix_close(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> bool {
+        a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn board_id_lifecycle_across_sides_and_fresh_scans() {
+        let tmp = temp_root("boardid");
+        let boards = tmp.join("boards");
+        let tiles = synthetic_tiles();
+        let mut st = BoardScanState::new();
+        assert!(st.is_empty());
+        st.board_id = Some("stale-id".into());
+        // First tile of a fresh scan clears any previous board id.
+        st.capture_tile(&tiles[0]).unwrap();
+        assert!(st.board_id.is_none());
+        let id = st.ensure_board_id(&boards);
+        assert!(id.starts_with("board_"), "generated id: {id}");
+        assert_eq!(st.ensure_board_id(&boards), id, "stable once created");
+        // More tiles on the same side and the other side keep the id.
+        st.capture_tile(&tiles[1]).unwrap();
+        st.set_active_side(BoardSide::Back);
+        assert_eq!(st.board_id.as_deref(), Some(id.as_str()));
+        st.capture_tile(&tiles[0]).unwrap();
+        assert_eq!(st.board_id.as_deref(), Some(id.as_str()));
+        // Resetting the back side (emptying the board) and capturing again
+        // starts a fresh board.
+        st.reset_side();
+        assert!(!st.is_empty(), "front tiles still present");
+        st.set_active_side(BoardSide::Front);
+        st.reset_side();
+        assert!(st.is_empty());
+        st.capture_tile(&tiles[0]).unwrap();
+        assert!(st.board_id.is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn finish_side_upserts_into_library_manifest() {
+        let root = temp_root("finish");
+        let boards = root.join("boards");
+        let tiles = synthetic_tiles();
+        let mut st = BoardScanState::new();
+        let id = st.ensure_board_id(&boards);
+        // Front side: finish -> upsert (this mirrors `board_scan_finish_side`).
+        st.capture_tile(&tiles[0]).unwrap();
+        st.capture_tile(&tiles[1]).unwrap();
+        let front = st.finish_side(BoardSide::Front, &boards, "20260102_030405").unwrap();
+        let (fw, fh) = image::image_dimensions(&front).unwrap();
+        let rec = library::upsert_board_side(&root, &id, BoardSide::Front, &front, fw, fh).unwrap();
+        assert_eq!(rec.front.as_ref().unwrap().path, "boards/board_front_20260102_030405.png");
+        assert_eq!((rec.front.as_ref().unwrap().width, rec.front.as_ref().unwrap().height), (fw, fh));
+        assert!(rec.back.is_none());
+        // Back side: same board id, now both sides are recorded.
+        st.set_active_side(BoardSide::Back);
+        st.capture_tile(&tiles[0]).unwrap();
+        let back = st.finish_side(BoardSide::Back, &boards, "20260102_030405").unwrap();
+        let (bw, bh) = image::image_dimensions(&back).unwrap();
+        let rec = library::upsert_board_side(&root, &id, BoardSide::Back, &back, bw, bh).unwrap();
+        assert_eq!(rec.sides_label(), "Front + Back");
+        assert_eq!(rec.back.as_ref().unwrap().path, "boards/board_back_20260102_030405.png");
+        assert!(rec.alignment.is_none());
+
+        // Library immediately lists the board and hides the side images.
+        let idx = library::scan_library(&root);
+        assert_eq!(idx.boards.len(), 1);
+        assert_eq!(idx.boards[0].id, id);
+        assert_eq!(idx.boards[0].sides_label(), "Front + Back");
+        assert!(idx.images.is_empty(), "side PNGs are referenced by the manifest");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_sided_sync_persists_alignment_and_exports_to_manifest() {
+        let root = temp_root("sync");
+        let id = "board_20261228_120000_ab12";
+        // A manifest with both sides already recorded.
+        write_test_png(&root.join("boards/front.png"), 120, 80, 1);
+        write_test_png(&root.join("boards/back.png"), 120, 80, 9);
+        library::upsert_board_side(&root, id, BoardSide::Front, &root.join("boards/front.png"), 120, 80).unwrap();
+        library::upsert_board_side(&root, id, BoardSide::Back, &root.join("boards/back.png"), 120, 80).unwrap();
+
+        let front = AlignImage::filled(120, 80, [40, 80, 120, 255]).unwrap();
+        let back = AlignImage::filled(120, 80, [20, 60, 100, 255]).unwrap();
+        let mut two = TwoSidedState::default();
+        two.prepare(front, back, library_source_token(), library_source_token());
+        two.library_board = Some(LibraryBoardRef {
+            root: root.clone(),
+            board_id: id.to_string(),
+        });
+        assert!(!two.matches_sources(1, 2), "library source tokens differ from scan generations");
+        let mut synced = two.alignment_rev;
+        // Opening the window does not write anything by itself.
+        assert!(!sync_alignment_to_library(&two, &mut synced).unwrap());
+        assert!(library::load_board_record(&root.join("boards"), id).unwrap().alignment.is_none());
+
+        // Manual alignment -> sync writes the transform + summary.
+        two.manual.front_pts = vec![[10.0, 10.0], [100.0, 15.0], [50.0, 60.0]];
+        two.manual.back_pts = vec![[110.0, 10.0], [20.0, 15.0], [70.0, 60.0]];
+        let res = two.apply_manual().unwrap();
+        assert_eq!(two.library_alignment().unwrap().method, "Manual");
+        assert!(sync_alignment_to_library(&two, &mut synced).unwrap());
+        assert!(!sync_alignment_to_library(&two, &mut synced).unwrap(), "no change -> no write");
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        let al = rec.alignment.as_ref().expect("alignment saved in manifest");
+        assert!(
+            matrix_close(&al.matrix, &two.transform.as_ref().unwrap().matrix),
+            "saved matrix matches the applied transform (JSON round-trips to within 1 ulp)"
+        );
+        assert_eq!(al.method, "Manual");
+        assert_eq!(al.inliers, res.inliers);
+        assert!((al.confidence - res.confidence).abs() < 1e-6);
+        assert!((al.residual_rms_px - res.residual_rms_px).abs() < 1e-9);
+        assert_eq!(
+            al.translation,
+            [
+                two.transform.as_ref().unwrap().matrix[0][2],
+                two.transform.as_ref().unwrap().matrix[1][2]
+            ]
+        );
+        assert!(al.transform().unwrap().matrix == al.matrix);
+
+        // Nudge -> the updated matrix is persisted.
+        two.nudge(0.5, true);
+        assert!(sync_alignment_to_library(&two, &mut synced).unwrap());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert!(
+            matrix_close(
+                &rec.alignment.as_ref().unwrap().matrix,
+                &two.transform.as_ref().unwrap().matrix
+            ),
+            "nudged matrix persisted"
+        );
+        assert!(
+            !matrix_close(
+                &rec.alignment.as_ref().unwrap().matrix,
+                &MirrorTransform::identity_mirrored(120.0).matrix
+            ),
+            "nudge changed the saved matrix"
+        );
+
+        // Exports recorded on the manifest.
+        let aligned = two.export_aligned_back(&root.join("boards"), "20261228_120500").unwrap();
+        let overlay = two.export_overlay(&root.join("boards"), "20261228_120500").unwrap();
+        assert!(record_library_export(&two, Some(&aligned), None).unwrap());
+        assert!(record_library_export(&two, None, Some(&overlay)).unwrap());
+        assert!(two.export_aligned_back(&root.join("boards"), "x").unwrap().is_file());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert_eq!(rec.aligned_back_png.as_deref(), Some("boards/board_back_aligned_20261228_120500.png"));
+        assert_eq!(rec.overlay_png.as_deref(), Some("boards/board_overlay_20261228_120500.png"));
+        assert!(library::resolve_path(&root, rec.aligned_back_png.as_deref().unwrap()).is_file());
+        // Export files are not side images, so the library lists them as images.
+        let idx = library::scan_library(&root);
+        let names: Vec<&str> = idx.images.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"board_back_aligned_20261228_120500.png"));
+        assert!(names.contains(&"board_overlay_20261228_120500.png"));
+        assert!(!names.contains(&"front.png") && !names.contains(&"back.png"));
+
+        // Reset transform -> summary is gone -> manifest alignment cleared.
+        two.reset_transform();
+        assert!(two.library_alignment().is_none());
+        assert!(sync_alignment_to_library(&two, &mut synced).unwrap());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert!(rec.alignment.is_none());
+        assert_eq!(rec.sides_label(), "Front + Back", "sides and exports kept");
+        assert!(rec.overlay_png.is_some());
+
+        // A window not opened for a board writes nothing.
+        let mut orphan = TwoSidedState::default();
+        let mut rev = 0;
+        assert!(!sync_alignment_to_library(&orphan, &mut rev).unwrap());
+        assert!(!record_library_export(&orphan, Some(&aligned), None).unwrap());
+        orphan.library_board = None;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_sided_preloads_saved_library_alignment() {
+        let saved = library::SavedAlignment {
+            matrix: MirrorTransform::from_params(12.0, 1.03, (88.0, -4.0), true).matrix,
+            rotation_deg: 12.0,
+            scale: 1.03,
+            translation: [88.0, -4.0],
+            mirrored: true,
+            method: "Combined".into(),
+            confidence: 0.97,
+            inliers: 11,
+            residual_rms_px: 0.42,
+            notes: vec!["loaded from manifest".into()],
+            saved_utc: "20261228_120000".into(),
+        };
+        let mut two = TwoSidedState::default();
+        two.prepare(
+            AlignImage::filled(120, 80, [1, 2, 3, 255]).unwrap(),
+            AlignImage::filled(120, 80, [4, 5, 6, 255]).unwrap(),
+            library_source_token(),
+            library_source_token(),
+        );
+        assert!(two.summary.is_none());
+        let rev_before = two.alignment_rev;
+        assert!(two.load_alignment(&saved));
+        assert!(two.alignment_rev > rev_before, "loading counts as an alignment change");
+        assert_eq!(two.transform.as_ref().unwrap().matrix, saved.matrix);
+        let s = two.summary.as_ref().unwrap();
+        assert_eq!(s.method, "Combined");
+        assert!((s.confidence - 0.97).abs() < 1e-6);
+        assert_eq!(s.inliers, 11);
+        assert!((s.residual_rms_px - 0.42).abs() < 1e-9);
+        assert_eq!(s.notes, vec!["loaded from manifest".to_string()]);
+        assert!(two.status_line().contains("aligned"));
+        assert!(two.status_error.is_none());
+        // Round-trips back to the manifest shape.
+        let back = two.library_alignment().unwrap();
+        assert_eq!(back.matrix, saved.matrix);
+        assert_eq!(back.method, "Combined");
+        assert_eq!(back.translation, saved.translation);
+        assert!((back.scale - 1.03).abs() < 1e-9);
+        // Invalid (singular) saved matrix is rejected.
+        let bad = library::SavedAlignment {
+            matrix: [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ..saved.clone()
+        };
+        let mut other = TwoSidedState::default();
+        other.prepare(
+            AlignImage::filled(40, 40, [1, 2, 3, 255]).unwrap(),
+            AlignImage::filled(40, 40, [4, 5, 6, 255]).unwrap(),
+            1,
+            2,
+        );
+        assert!(!other.load_alignment(&bad));
+        assert!(other.summary.is_none());
     }
 }

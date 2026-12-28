@@ -729,7 +729,14 @@ impl CameraSession {
     }
 
     /// `~/Pictures/OpenMicro` (falls back to `./OpenMicro` if `HOME` is unset).
+    /// `OPENMICRO_LIBRARY_DIR` overrides the folder (library root, snaps,
+    /// board manifests/exports and recordings all live under it).
     pub fn snap_dir() -> PathBuf {
+        if let Some(dir) = std::env::var_os("OPENMICRO_LIBRARY_DIR") {
+            if !dir.is_empty() {
+                return PathBuf::from(dir);
+            }
+        }
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
@@ -1095,6 +1102,11 @@ pub(crate) fn utc_stamp() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;
+    utc_stamp_from_secs(secs)
+}
+
+/// `YYYYMMDD_HHMMSS` in UTC for a Unix timestamp in seconds.
+pub(crate) fn utc_stamp_from_secs(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);

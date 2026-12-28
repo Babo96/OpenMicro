@@ -62,6 +62,13 @@ impl OpenMicroApp {
         CentralPanel::default()
             .frame(Frame::new().fill(p.panel).inner_margin(Margin::same(0)))
             .show(ui, |ui| {
+                // The Library rail tab replaces the live canvas (and its doc
+                // tab strip) with the gallery / board / image viewer; the
+                // camera keeps running in the background.
+                if self.library_active() {
+                    self.ui_library_central(ui);
+                    return;
+                }
                 if self.workspace != Workspace::Analysis && !self.is_solder() {
                     self.ui_doc_tabs(ui);
                 }

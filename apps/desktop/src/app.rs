@@ -203,6 +203,14 @@ pub struct OpenMicroApp {
     pub two_sided_spinner_shown: bool,
     /// Time of the last successful tile capture (canvas confirmation badge).
     pub board_capture_flash: f64,
+
+    // Library
+    pub library: crate::library::LibraryState,
+    pub library_ui: crate::library_ui::LibraryUi,
+    /// `TwoSidedState::alignment_rev` last written to the library manifest.
+    pub two_sided_library_synced_rev: u64,
+    /// Previous frame's `two_sided.open` (detect the window closing).
+    pub two_sided_was_open: bool,
 }
 
 impl OpenMicroApp {
@@ -215,6 +223,7 @@ impl OpenMicroApp {
             status = ?session.status,
             "camera session started"
         );
+        let library = crate::library::LibraryState::new(&crate::library::library_root());
         Self {
             session,
             dark: true,
@@ -247,6 +256,10 @@ impl OpenMicroApp {
             two_sided_pending: None,
             two_sided_spinner_shown: false,
             board_capture_flash: f64::NEG_INFINITY,
+            library,
+            library_ui: crate::library_ui::LibraryUi::default(),
+            two_sided_library_synced_rev: 0,
+            two_sided_was_open: false,
         }
     }
 
@@ -315,6 +328,11 @@ impl OpenMicroApp {
         // 2. Keyboard shortcuts (never while a text field / drag value is editing).
         self.handle_shortcuts(ctx);
 
+        // 2a. Library: re-scan when manifests / exports changed, and drain the
+        // background thumbnail / preview loaders without blocking.
+        self.library.maybe_refresh();
+        self.library.poll();
+
         // 2b. Board Scan: auto-capture + throttled live overlap hint. Skipped
         // while the two-sided alignment window is in front.
         if self.board_scan.mode_active && !self.two_sided.open {
@@ -377,6 +395,9 @@ impl OpenMicroApp {
         if self.two_sided_pending.is_some() {
             ctx.request_repaint();
         }
+        if self.library.is_busy() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
     }
 
     pub fn dock_visible(&self) -> bool {
@@ -402,6 +423,36 @@ impl OpenMicroApp {
         }
         if ctx.egui_wants_keyboard_input() {
             // The user is typing in a text field / inline label; let it have the keys.
+            return;
+        }
+        // While the Library replaces the central canvas, marking / caliper
+        // shortcuts are suppressed. Esc closes the pairing dialog or returns to
+        // the gallery, F7 still starts a Board Scan and Tab toggles focus mode.
+        if self.library_active() {
+            let keys = [Key::Escape, Key::F7, Key::Tab, Key::F];
+            let pressed: Vec<Key> = ctx.input_mut(|i| {
+                keys.iter()
+                    .copied()
+                    .filter(|k| i.consume_key(Modifiers::NONE, *k))
+                    .collect()
+            });
+            for key in pressed {
+                match key {
+                    Key::Escape => {
+                        if self.focus_mode {
+                            self.focus_mode = false;
+                        } else {
+                            self.library.escape();
+                        }
+                    }
+                    Key::F7 => self.board_scan_f7(),
+                    Key::Tab => self.toggle_focus_mode(),
+                    Key::F => {
+                        self.library.fit_view();
+                    }
+                    _ => {}
+                }
+            }
             return;
         }
         let keys = [
@@ -483,6 +534,9 @@ impl OpenMicroApp {
     }
 
     fn escape(&mut self) {
+        if self.library_active() && self.library.escape() {
+            return;
+        }
         if !self.mark.escape() && self.focus_mode {
             self.focus_mode = false;
         }
