@@ -7,11 +7,15 @@
 //! macOS may show a camera permission prompt for the terminal on first use; the
 //! backend waits at most 10 s for an answer and then reports `PermissionDenied`.
 
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use om_camera::MacOsBackend;
+#[cfg(target_os = "macos")]
 use om_core::camera::CameraBackend;
 
+#[cfg(target_os = "macos")]
 struct Args {
     width: u32,
     height: u32,
@@ -21,6 +25,7 @@ struct Args {
     id: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
 fn parse_args() -> Args {
     let mut args = Args {
         width: 1280,
@@ -60,6 +65,7 @@ fn parse_args() -> Args {
     args
 }
 
+#[cfg(target_os = "macos")]
 fn main() {
     let args = parse_args();
     let backend = MacOsBackend::new();
@@ -166,4 +172,9 @@ fn main() {
     if received == 0 {
         std::process::exit(2);
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    println!("macos only");
 }
