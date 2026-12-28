@@ -7,3 +7,6 @@ edition.workspace = true
 om-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+image.workspace = true
