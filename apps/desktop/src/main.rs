@@ -3,6 +3,7 @@
 //! Modules:
 //! - [`app`]: state, per-frame orchestration, shortcuts and actions
 //! - [`session`]: camera lifecycle, frame channel, texture upload, fps, snaps
+//! - [`recording`]: recording options, frame pacing and output naming (om-encode)
 //! - [`theme`]: "Darkroom Instrument" tokens and egui styling
 //! - [`top_bar`]: title bar, instrument strip, status bar
 //! - [`controls_panel`]: icon rail, context panel (Capture), inspector
@@ -22,6 +23,7 @@ mod icons;
 mod marking;
 mod marking_canvas;
 mod placeholders;
+mod recording;
 mod session;
 mod theme;
 mod top_bar;

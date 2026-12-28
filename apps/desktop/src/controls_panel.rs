@@ -13,6 +13,7 @@ use crate::app::{OpenMicroApp, RailTab, Workspace};
 use crate::dock::{annotation_type_label, measurement_type_label};
 use crate::icons::{self, Icon};
 use crate::marking::{ink_color, CaliperKind, TolMode, Tool};
+use crate::recording::{self, RecordOptions};
 use crate::session::{format_fps, SessionStatus};
 use crate::theme::{self, alpha, overlay, Palette};
 use crate::widgets::{self, ToastKind};
@@ -254,13 +255,14 @@ impl OpenMicroApp {
         });
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(gap, gap);
+            let recording = self.session.recording().is_some();
             if widgets::action_button(
                 ui,
                 &p,
                 Icon::Record,
-                if self.recording { "Stop rec" } else { "Record" },
+                if recording { "Stop rec" } else { "Record" },
                 Some("F9"),
-                self.recording,
+                recording,
                 false,
                 true,
                 col_w,
@@ -281,6 +283,31 @@ impl OpenMicroApp {
                 col_w,
             );
         });
+        if let Some(rec) = self.session.recording() {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.2, overlay::DANGER);
+                ui.label(
+                    RichText::new(format!(
+                        "REC {}",
+                        recording::format_elapsed(rec.started_at.elapsed().as_secs_f64())
+                    ))
+                    .size(11.5)
+                    .strong()
+                    .monospace()
+                    .color(overlay::DANGER),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(recording::encoder_tag(&rec.info))
+                            .size(10.5)
+                            .monospace()
+                            .color(p.text_dim),
+                    );
+                });
+            });
+        }
         if let Some(path) = self.last_snap.clone() {
             ui.add_space(6.0);
             let name = path
@@ -302,6 +329,12 @@ impl OpenMicroApp {
             .response
             .on_hover_text(path.display().to_string());
         }
+
+        // ---- Recording (om-encode: hardware-first MP4) ---------------------
+        ui.add_space(12.0);
+        theme::section_label(ui, &p, "Recording");
+        ui.add_space(2.0);
+        self.ui_recording_card(ui);
 
         // ---- Live format ---------------------------------------------------
         ui.add_space(12.0);
@@ -349,6 +382,147 @@ impl OpenMicroApp {
         theme::section_label(ui, &p, "Software adjustments — applied after capture");
         ui.add_space(2.0);
         self.ui_software_adjustments(ui);
+    }
+
+    /// Recording card: live encoder state while recording, plus codec /
+    /// acceleration / quality options (locked while a recording is active).
+    fn ui_recording_card(&mut self, ui: &mut Ui) {
+        let p = self.palette();
+        let active = self
+            .session
+            .recording()
+            .filter(|r| r.active)
+            .cloned();
+        let recording = self.is_recording();
+        let mut opts = self.record_opts;
+        let stream = self.session.stream.clone();
+
+        theme::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            if let Some(rec) = &active {
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 3.2, overlay::DANGER);
+                let secs = rec.started_at.elapsed().as_secs();
+                ui.label(
+                    RichText::new(format!(
+                        "Recording · {} pushed · {} dropped · {:02}:{:02}",
+                        rec.frames_pushed,
+                        rec.frames_dropped,
+                        secs / 60,
+                        secs % 60,
+                    ))
+                    .size(11.0)
+                    .monospace()
+                    .color(p.text_dim),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        rec.info.backend,
+                        if rec.info.hardware {
+                            "hardware encoder"
+                        } else {
+                            "software encoder"
+                        }
+                    ))
+                    .size(11.0)
+                    .color(p.text),
+                );
+                ui.label(
+                    RichText::new(
+                        rec.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )
+                    .size(10.5)
+                    .monospace()
+                    .color(p.text_faint),
+                );
+                ui.add_space(6.0);
+            }
+
+            ui.add_enabled_ui(!recording, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Codec").size(11.0).color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut codec = opts.codec;
+                        if widgets::segmented(ui, &p, &mut codec, &RecordOptions::CODECS) {
+                            opts.codec = codec;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Acceleration").size(11.0).color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut accel = opts.acceleration;
+                        if widgets::segmented(ui, &p, &mut accel, &RecordOptions::ACCELERATIONS) {
+                            opts.acceleration = accel;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Quality").size(11.0).color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut quality = opts.bitrate_preset;
+                        if widgets::segmented(ui, &p, &mut quality, &RecordOptions::BITRATE_PRESETS)
+                        {
+                            opts.bitrate_preset = quality;
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(4.0);
+            match &stream {
+                Some(s) => {
+                    let target_fps = if s.fps > 0.0 { s.fps } else { 30.0 };
+                    let bitrate = opts.bitrate_bps(s.width, s.height, target_fps) as f64 / 1_000_000.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "MP4 · {}×{} @ {} fps · ~{:.1} Mbps",
+                            s.width,
+                            s.height,
+                            format_fps(target_fps),
+                            bitrate
+                        ))
+                        .size(11.0)
+                        .monospace()
+                        .color(p.text_faint),
+                    );
+                }
+                None => {
+                    ui.label(
+                        RichText::new("No live format — open a camera to record.")
+                            .size(11.0)
+                            .color(p.text_faint),
+                    );
+                }
+            }
+            let hint = if recording {
+                "Stop recording (F9) to change codec, acceleration or quality."
+            } else {
+                match opts.acceleration {
+                    om_encode::Acceleration::Auto => {
+                        "Auto uses the hardware encoder and falls back to software H.264."
+                    }
+                    om_encode::Acceleration::HardwareOnly => {
+                        "HW requires a hardware encoder (HEVC is hardware-only)."
+                    }
+                    om_encode::Acceleration::SoftwareOnly => {
+                        "SW uses openh264 (H.264 only; HEVC reports an error)."
+                    }
+                }
+            };
+            ui.label(RichText::new(hint).size(10.5).color(p.text_faint));
+        });
+
+        if opts != self.record_opts {
+            self.record_opts = opts;
+        }
     }
 
     /// Software image adjustments bound directly to `session.adjustments`.
@@ -1194,7 +1368,7 @@ impl OpenMicroApp {
             for (key, action) in [
                 ("Space", "Freeze / unfreeze"),
                 ("F8", "Snap PNG"),
-                ("F9", "Record (preview)"),
+                ("F9", "Record / stop (MP4, HW-first)"),
                 ("F / 1", "Fit / 100%"),
                 ("+ / −", "Zoom in / out"),
                 ("Z", "Cycle zoom presets"),
