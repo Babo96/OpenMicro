@@ -2530,6 +2530,7 @@ dependencies = [
 name = "om-record"
 version = "0.1.0"
 dependencies = [
+ "image",
  "om-core",
  "thiserror 2.0.27",
  "tracing",
