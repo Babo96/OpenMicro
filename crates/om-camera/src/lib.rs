@@ -19,3 +19,14 @@ pub mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxBackend, LinuxDevice};
+
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+#[cfg(target_os = "windows")]
+pub use windows::{WindowsBackend, WindowsDevice};
+
+/// Platform-independent helpers for the Windows backend, also exercised by host
+/// unit tests.
+#[cfg(any(target_os = "windows", test))]
+mod msmf_helpers;
