@@ -9,7 +9,22 @@ and calibrated measurement, and layers electronics-specific workflows on top.
 
 ## Status
 
-Planning / evaluation complete; implementation not started. Read the documents below.
+Implementation in progress (M1/M2). On `main`:
+
+- **Core crates:** `om-core` domain types; `om-uvc` UVC descriptor parser + control protocol; `om-ctrl` libusb
+  UVC transport + capability probe; `om-camera` capture backends (macOS AVFoundation, Linux V4L2,
+  Windows Media Foundation/DirectShow — the latter two compile-checked only) + synthetic `FakeBackend`;
+  `om-image` decode (MJPEG/RGBA/BGR/NV12/YUY2) + software adjustments, histogram, focus score;
+  `om-annotate` annotation/layer/undo model; `om-measure` calibration, units, tolerances, measurement sheet;
+  `om-record` replay ring buffer + MJPEG AVI writer.
+- **Desktop app (`apps/desktop`):** Darkroom Instrument egui shell wired to the real macOS camera by
+  default (`OPENMICRO_BACKEND=fake` for synthetic): live NV12→RGBA view, capability-driven hardware
+  controls via libusb UVC (9 controls on the connected unit), working software adjustments panel,
+  format switching, snapshot PNG, live histogram, presets, freeze/zoom/pan, Quick Caliper (uncalibrated).
+- **In progress (lanes):** M2 marking/calibration/caliper UI (`m2-marking-ui`) and hardware-accelerated
+  recorder crate `om-encode` (`hw-encode`).
+- **Next:** wire recorder into UI (Record button), GPU shader preview path, marking/measurement UI
+  merge, project save/load, then M3 electronics toolkit.
 
 ## Documents
 
