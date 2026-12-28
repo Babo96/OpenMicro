@@ -2316,7 +2316,6 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.27",
 ]
 
 [[package]]
@@ -2361,6 +2360,7 @@ dependencies = [
  "image",
  "om-core",
  "serde",
+ "serde_json",
  "thiserror 2.0.27",
  "zune-jpeg",
 ]
