@@ -16,15 +16,21 @@ Implementation in progress (M1/M2). On `main`:
   Windows Media Foundation/DirectShow — the latter two compile-checked only) + synthetic `FakeBackend`;
   `om-image` decode (MJPEG/RGBA/BGR/NV12/YUY2) + software adjustments, histogram, focus score;
   `om-annotate` annotation/layer/undo model; `om-measure` calibration, units, tolerances, measurement sheet;
-  `om-record` replay ring buffer + MJPEG AVI writer.
+  `om-record` replay ring buffer + MJPEG AVI writer; `om-encode` hardware-accelerated recorder
+  (macOS AVAssetWriter/VideoToolbox H.264/HEVC, openh264 software fallback); `om-stitch` PCB tile
+  stitching engine; `om-align` two-sided front/back registration (shape, holes/vias, manual).
 - **Desktop app (`apps/desktop`):** Darkroom Instrument egui shell wired to the real macOS camera by
   default (`OPENMICRO_BACKEND=fake` for synthetic): live NV12→RGBA view, capability-driven hardware
   controls via libusb UVC (9 controls on the connected unit), working software adjustments panel,
-  format switching, snapshot PNG, live histogram, presets, freeze/zoom/pan, Quick Caliper (uncalibrated).
-- **In progress (lanes):** M2 marking/calibration/caliper UI (`m2-marking-ui`) and hardware-accelerated
-  recorder crate `om-encode` (`hw-encode`).
-- **Next:** wire recorder into UI (Record button), GPU shader preview path, marking/measurement UI
-  merge, project save/load, then M3 electronics toolkit.
+  format switching, snapshot PNG, live histogram, presets, freeze/zoom/pan; M2 marking tools
+  (callouts/text/highlights/arrows/pins/traces, layers, undo/redo, CSV exports), calibration wizard,
+  calibrated Quick Caliper with tolerance/verdict, measurement sheet; hardware-accelerated recording
+  (Record/F9, REC HUD, codec/acceleration/quality options).
+- **In progress (lane):** `board-scan-ui` — Board Scan panel (front/back tile capture & preview,
+  F7 capture & stitch, undo/reset/export) and two-sided alignment window (auto shape/holes/combined,
+  manual hole-pair picking, overlay preview, export).
+- **Next:** GPU shader preview path, project save/load + reports, edge snap and more measurement
+  tools, replay ring UI, M3 polish.
 
 ## Documents
 
