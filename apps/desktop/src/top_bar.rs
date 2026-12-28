@@ -8,6 +8,7 @@ use eframe::egui::{
 
 use crate::app::{OpenMicroApp, Preset, Workspace};
 use crate::icons::{self, Icon};
+use crate::recording;
 use crate::session::{format_fps, SessionStatus};
 use crate::theme::{self, alpha, overlay, Palette};
 use crate::widgets::{self, ToastKind};
@@ -257,13 +258,14 @@ impl OpenMicroApp {
                     {
                         self.do_snap();
                     }
+                    let recording = self.session.recording().filter(|r| r.active).cloned();
                     if widgets::action_button(
                         ui,
                         &p,
                         Icon::Record,
-                        if self.recording { "Stop" } else { "Record" },
+                        if recording.is_some() { "Stop" } else { "Record" },
                         Some("F9"),
-                        self.recording,
+                        recording.is_some(),
                         false,
                         true,
                         96.0,
@@ -272,8 +274,8 @@ impl OpenMicroApp {
                     {
                         self.toggle_record();
                     }
-                    if self.recording {
-                        rec_pill(ui, self.rec_elapsed());
+                    if let Some(rec) = &recording {
+                        rec_pill(ui, self.rec_elapsed(), &recording::encoder_tag(&rec.info));
                     }
                     if !solder
                         && widgets::action_button(
@@ -362,10 +364,26 @@ impl OpenMicroApp {
                             .monospace()
                             .color(fps_color),
                     );
+                    if let Some(rec) = self.session.recording() {
+                        status_sep(ui, &p);
+                        let (rec_rect, _) =
+                            ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(rec_rect.center(), 3.2, overlay::DANGER);
+                        ui.label(
+                            RichText::new(format!(
+                                "Rec: {}",
+                                recording::encoder_long(&rec.info)
+                            ))
+                            .size(11.0)
+                            .monospace()
+                            .color(overlay::DANGER),
+                        );
+                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                        let hint = "Space Freeze · F8 Snap · M Caliper · N Callout · C Calibrate · Tab Hide UI";
+                        let hint = "Space Freeze · F8 Snap · F9 Record · M Caliper · N Callout · C Calibrate · Tab Hide UI";
                         ui.label(RichText::new(hint).size(10.5).color(p.text_faint));
                         status_sep(ui, &p);
 
@@ -530,9 +548,10 @@ fn quick_actions_hint(ui: &mut Ui, p: &Palette, modifier: &str) -> Response {
     resp
 }
 
-/// Pulsing-ish REC pill shown beside the Record button while recording.
-fn rec_pill(ui: &mut Ui, secs: f32) {
-    let text = format!("REC {:02}:{:02}", (secs as u32) / 60, (secs as u32) % 60);
+/// REC pill shown beside the Record button while recording:
+/// red dot + `REC mm:ss · H264 HW` (codec + hardware/software encoder).
+fn rec_pill(ui: &mut Ui, secs: f32, encoder: &str) {
+    let text = format!("REC {} · {}", recording::format_elapsed(secs as f64), encoder);
     let font = FontId::new(10.0, FontFamily::Monospace);
     let galley = ui
         .painter()

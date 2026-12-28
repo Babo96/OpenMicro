@@ -308,9 +308,14 @@ impl OpenMicroApp {
             );
         }
 
-        if self.recording {
+        if let Some(rec) = self.session.recording().filter(|r| r.active) {
             let secs = self.rec_elapsed() as u32;
-            let text = format!("REC {:02}:{:02}", secs / 60, secs % 60);
+            let text = format!(
+                "REC {:02}:{:02} · {}",
+                secs / 60,
+                secs % 60,
+                crate::recording::encoder_tag(&rec.info)
+            );
             let w = painter
                 .layout_no_wrap(text.clone(), FontId::new(10.5, FontFamily::Monospace), overlay::DANGER)
                 .size()

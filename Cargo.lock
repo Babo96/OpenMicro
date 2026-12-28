@@ -2679,6 +2679,7 @@ dependencies = [
  "om-camera",
  "om-core",
  "om-ctrl",
+ "om-encode",
  "om-image",
  "om-measure",
  "tracing",

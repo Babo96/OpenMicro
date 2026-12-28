@@ -8,6 +8,7 @@ use om_core::frame::PixelFormat;
 
 use crate::dock::DockTab;
 use crate::marking::{export_csv, format_microns_per_px, CaliperKind, MarkingState, Tool};
+use crate::recording::{self, RecordOptions};
 use crate::session::{format_fps, CameraSession, SessionStatus};
 use crate::theme::{self, Palette};
 use crate::widgets::{Histogram, Toast, ToastKind};
@@ -166,8 +167,8 @@ pub struct OpenMicroApp {
 
     // Capture state
     pub frozen: bool,
-    pub recording: bool,
-    pub rec_started: f64,
+    /// Recording options edited in the Capture panel (applied on next start).
+    pub record_opts: RecordOptions,
     pub last_snap: Option<PathBuf>,
 
     // Canvas + annotations / calibrated measurements
@@ -214,8 +215,7 @@ impl OpenMicroApp {
             focus_mode: false,
             dock_height: 0.0,
             frozen: false,
-            recording: false,
-            rec_started: 0.0,
+            record_opts: RecordOptions::default(),
             last_snap: None,
             canvas: CanvasState::default(),
             mark: MarkingState::new(),
@@ -282,6 +282,13 @@ impl OpenMicroApp {
                 _ => {}
             }
         }
+        // Encoder errors / unexpected stops were recorded by the session.
+        if self.session.last_recording_error().is_some() {
+            if let Some(err) = self.session.take_recording_error() {
+                tracing::warn!("recording stopped by encoder error: {err}");
+                self.toast(ToastKind::Error, "Recording stopped", Some(err));
+            }
+        }
 
         // 2. Keyboard shortcuts (never while a text field / drag value is editing).
         self.handle_shortcuts(ctx);
@@ -324,7 +331,7 @@ impl OpenMicroApp {
             SessionStatus::NoFrames => ctx.request_repaint_after(std::time::Duration::from_millis(120)),
             _ => {}
         }
-        if self.recording || !self.toasts.is_empty() {
+        if self.is_recording() || !self.toasts.is_empty() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
@@ -445,31 +452,90 @@ impl OpenMicroApp {
         self.frozen = !self.frozen;
     }
 
+    /// True while a recording is being written.
+    pub fn is_recording(&self) -> bool {
+        self.session.recording().is_some()
+    }
+
+    /// Start or stop recording the processed live view (F9 / Record button).
     pub fn toggle_record(&mut self) {
-        if self.recording {
-            self.recording = false;
-            let secs = (self.time - self.rec_started).max(0.0);
-            self.toast(
-                ToastKind::Info,
-                format!("Recording stopped · {:.0}s", secs),
-                Some("Nothing was written — the encoder lands in a later milestone.".into()),
-            );
-        } else {
-            self.recording = true;
-            self.rec_started = self.time;
-            self.toast(
-                ToastKind::Info,
-                "Recording started",
-                Some("Preview only: the REC timer is visual, no clip is written yet.".into()),
-            );
+        if self.session.recording().is_some() {
+            match self.session.stop_recording() {
+                Ok(summary) => {
+                    let _ = self.session.take_last_summary();
+                    let title = recording::saved_title(&summary);
+                    let detail = format!(
+                        "{} · {} · {} frames written",
+                        summary.info.path.display(),
+                        recording::encoder_long(&summary.info),
+                        summary.frames_written
+                    );
+                    tracing::info!("{} ({detail})", title);
+                    self.toast(ToastKind::Success, title, Some(detail));
+                }
+                Err(e) => {
+                    let _ = self.session.take_last_summary();
+                    tracing::warn!("recording stop failed: {e}");
+                    self.toast(ToastKind::Error, "Recording could not be saved", Some(e));
+                }
+            }
+            return;
+        }
+        match self.session.start_recording(self.record_opts) {
+            Ok(path) => {
+                let info = self.session.recording().map(|r| r.info.clone());
+                let (backend, tag) = match &info {
+                    Some(i) => (
+                        format!(
+                            "{} {}",
+                            i.backend,
+                            if i.hardware { "HW" } else { "SW" }
+                        ),
+                        recording::encoder_tag(i),
+                    ),
+                    None => ("unknown backend".into(), "?".into()),
+                };
+                tracing::info!(
+                    path = %path.display(),
+                    backend = %backend,
+                    encoder = %tag,
+                    "recording started from UI"
+                );
+                self.toast(
+                    ToastKind::Success,
+                    format!("Recording → {}", path.display()),
+                    Some(format!("{backend} · {tag} · MP4 · stop with F9")),
+                );
+            }
+            Err(e) => {
+                tracing::warn!("recording start failed: {e}");
+                self.toast(ToastKind::Error, "Recording could not start", Some(e));
+            }
         }
     }
 
+    /// Seconds since the active recording started (0 when idle).
     pub fn rec_elapsed(&self) -> f32 {
-        if self.recording {
-            ((self.time - self.rec_started).max(0.0)) as f32
-        } else {
-            0.0
+        self.session
+            .recording()
+            .map(|r| r.started_at.elapsed().as_secs_f32())
+            .unwrap_or(0.0)
+    }
+
+    /// Toast a recording that the session finalised on its own (camera switch,
+    /// format change) so the clip is not lost silently.
+    fn notify_auto_stopped_recording(&mut self, reason: &str) {
+        if let Some(summary) = self.session.take_last_summary() {
+            let title = recording::saved_title(&summary);
+            tracing::info!("{title} (finalised automatically before {reason})");
+            self.toast(
+                ToastKind::Success,
+                title,
+                Some(format!(
+                    "Recording finalised automatically before {reason} · {}",
+                    summary.info.path.display()
+                )),
+            );
         }
     }
 
@@ -532,6 +598,7 @@ impl OpenMicroApp {
             Err(e) => self
                 .toast(ToastKind::Error, "Could not open camera", Some(e)),
         }
+        self.notify_auto_stopped_recording("switching camera");
     }
 
     pub fn change_format(&mut self, index: usize) {
@@ -551,6 +618,7 @@ impl OpenMicroApp {
             }
             Err(e) => self.toast(ToastKind::Error, "Format not changed", Some(e)),
         }
+        self.notify_auto_stopped_recording("changing format");
     }
 
     pub fn set_workspace(&mut self, ws: Workspace) {
