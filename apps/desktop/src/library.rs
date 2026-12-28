@@ -24,6 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,7 +35,6 @@ use om_align::{
 use serde::{Deserialize, Serialize};
 
 use crate::board_scan::{fit_dims, preview_transform, BoardSide, BACK_TINT};
-use crate::session::CameraSession;
 
 /// Long side of the front/back previews kept in memory by the board viewer.
 pub const BOARD_PREVIEW_MAX_DIM: u32 = 1800;
@@ -52,10 +52,76 @@ pub const VIDEO_EXTS: [&str; 4] = ["mp4", "mov", "avi", "mkv"];
 // Library paths
 // ---------------------------------------------------------------------------
 
-/// Library root: `OPENMICRO_LIBRARY_DIR` when set, otherwise
-/// `CameraSession::snap_dir()` (`~/Pictures/OpenMicro`).
+/// Built-in default library folder: `~/Pictures/OpenMicro` (falls back to
+/// `./OpenMicro` when `HOME` is unset).
+pub fn default_library_root() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    home.join("Pictures").join("OpenMicro")
+}
+
+/// `OPENMICRO_LIBRARY_DIR` when set and non-empty (dev / test override that
+/// wins over the persisted setting).
+pub fn env_library_override() -> Option<PathBuf> {
+    match std::env::var_os("OPENMICRO_LIBRARY_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => None,
+    }
+}
+
+/// Pure precedence rule: env override > persisted setting > default. Empty
+/// values count as unset.
+pub fn resolve_library_root(env_override: Option<&Path>, setting: Option<&Path>) -> PathBuf {
+    if let Some(env) = env_override {
+        if !env.as_os_str().is_empty() {
+            return env.to_path_buf();
+        }
+    }
+    if let Some(setting) = setting {
+        if !setting.as_os_str().is_empty() {
+            return setting.to_path_buf();
+        }
+    }
+    default_library_root()
+}
+
+static ACTIVE_LIBRARY_ROOT: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn active_root_cell() -> &'static Mutex<Option<PathBuf>> {
+    ACTIVE_LIBRARY_ROOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Set the in-process active library folder (snaps, boards, recordings,
+/// exports and the Library browser all follow it).
+pub fn set_active_library_root(root: PathBuf) {
+    *active_root_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(root);
+}
+
+/// Initialise the active library folder from persisted settings at startup
+/// (env override still wins). Returns the active root.
+pub fn init_active_library_root(settings: &crate::settings::Settings) -> PathBuf {
+    let root = resolve_library_root(
+        env_library_override().as_deref(),
+        settings.library_root.as_deref(),
+    );
+    set_active_library_root(root.clone());
+    root
+}
+
+/// Active library root: env override > persisted setting (initialised at app
+/// startup via [`init_active_library_root`]) > `~/Pictures/OpenMicro`.
 pub fn library_root() -> PathBuf {
-    CameraSession::snap_dir()
+    if let Some(root) = active_root_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return root;
+    }
+    resolve_library_root(env_library_override().as_deref(), None)
 }
 
 pub fn boards_dir_in(root: &Path) -> PathBuf {
@@ -1842,6 +1908,26 @@ impl LibraryState {
         st
     }
 
+    /// Point the library at `root` and rescan immediately. When the root
+    /// actually changes the viewer, selection, pairing state and thumbnail
+    /// cache are reset; with the same root it just refreshes. Returns `true`
+    /// when the root changed.
+    pub fn set_root(&mut self, root: &Path) -> bool {
+        let changed = self.root != root;
+        if changed {
+            self.root = root.to_path_buf();
+            self.viewer = LibraryViewer::Gallery;
+            self.selected = None;
+            self.pair_front = None;
+            self.pair_back = None;
+            self.pairing_open = false;
+            // Fresh loader so cached thumbnails of the old root are dropped.
+            self.thumbs = ThumbnailLoader::new();
+        }
+        self.refresh();
+        changed
+    }
+
     /// Re-scan the library and refresh the open board viewer (manifest) while
     /// keeping thumbnails / viewer state where possible.
     pub fn refresh(&mut self) {
@@ -2626,5 +2712,55 @@ mod tests {
         fn refresh_open_board_id_matches(&self, id: &str) -> bool {
             self.open_board_id() == Some(id)
         }
+    }
+
+    #[test]
+    fn set_root_rescans_and_resets_viewer() {
+        let tmp_a = TempDir::new("rootA");
+        let tmp_b = TempDir::new("rootB");
+        let root_a = &tmp_a.path;
+        let root_b = &tmp_b.path;
+        write_png(&root_a.join("snap_a1.png"), 24, 16, 1);
+        write_png(&root_a.join("snap_a2.png"), 24, 16, 2);
+        let board_front = root_b.join("boards").join("front_b.png");
+        write_png(&board_front, 40, 30, 3);
+        let rec = create_board_from_images(root_b, Some(&board_front), None, "B board").unwrap();
+        write_png(&root_b.join("snap_b1.png"), 24, 16, 4);
+
+        let mut lib = LibraryState::new(root_a);
+        assert_eq!(lib.root, root_a.to_path_buf());
+        assert_eq!(lib.index.counts(), (0, 2, 0));
+        // Open an image viewer in root A.
+        assert!(lib.open_image(&root_a.join("snap_a1.png")));
+        assert!(!lib.is_gallery());
+        assert!(lib.selected.is_some());
+
+        // Switching root rescans immediately, closes the viewer and clears
+        // selection/pairing state.
+        lib.pair_front = Some(absolutize(&root_a.join("snap_a1.png")));
+        lib.pairing_open = true;
+        assert!(lib.set_root(root_b), "root changed");
+        assert_eq!(lib.root, root_b.to_path_buf());
+        assert!(lib.is_gallery(), "viewer reset to gallery");
+        assert!(lib.selected.is_none());
+        assert!(lib.pair_front.is_none() && !lib.pairing_open);
+        assert_eq!(lib.index.counts(), (1, 1, 0), "index reflects the new root");
+        assert_eq!(lib.index.boards[0].id, rec.id);
+        assert_eq!(lib.index.images[0].name, "snap_b1.png");
+        assert!(lib.last_refresh.is_some());
+        // The board from the new root opens normally.
+        assert!(lib.open_board(&rec.id));
+        assert!(!lib.is_gallery());
+
+        // Same root -> no reset (viewer stays open), but the index is refreshed.
+        write_png(&root_b.join("snap_b2.png"), 24, 16, 5);
+        assert!(!lib.set_root(root_b), "same root -> unchanged");
+        assert!(!lib.is_gallery(), "viewer kept when root did not change");
+        assert_eq!(lib.index.images.len(), 2, "same-root call still rescans");
+
+        // Old root data is not visible anymore.
+        assert!(lib.open_image(&root_a.join("snap_a1.png")), "explicit path still openable");
+        lib.set_root(root_b);
+        assert!(lib.index.images.iter().all(|i| i.path.starts_with(root_b)));
     }
 }

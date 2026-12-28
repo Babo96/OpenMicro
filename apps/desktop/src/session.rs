@@ -728,19 +728,12 @@ impl CameraSession {
         self.started_at.elapsed()
     }
 
-    /// `~/Pictures/OpenMicro` (falls back to `./OpenMicro` if `HOME` is unset).
-    /// `OPENMICRO_LIBRARY_DIR` overrides the folder (library root, snaps,
-    /// board manifests/exports and recordings all live under it).
+    /// Active library folder: snaps, finished board sides, alignment exports
+    /// and recordings are all written under it. Resolved by
+    /// [`crate::library::library_root`]: `OPENMICRO_LIBRARY_DIR` env override >
+    /// persisted Settings library folder > `~/Pictures/OpenMicro`.
     pub fn snap_dir() -> PathBuf {
-        if let Some(dir) = std::env::var_os("OPENMICRO_LIBRARY_DIR") {
-            if !dir.is_empty() {
-                return PathBuf::from(dir);
-            }
-        }
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
-        home.join("Pictures").join("OpenMicro")
+        crate::library::library_root()
     }
 
     /// Save an RGBA8 frame as `snap_YYYYMMDD_HHMMSS.png` in `dir` (created if needed).

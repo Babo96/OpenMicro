@@ -211,11 +211,23 @@ pub struct OpenMicroApp {
     pub two_sided_library_synced_rev: u64,
     /// Previous frame's `two_sided.open` (detect the window closing).
     pub two_sided_was_open: bool,
+
+    // Settings (persisted JSON; library folder)
+    pub settings: crate::settings::Settings,
+    pub settings_path: PathBuf,
+    pub settings_ui: crate::settings_ui::SettingsUiState,
 }
 
 impl OpenMicroApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
+        // Persisted settings first: they decide the active library folder
+        // (env OPENMICRO_LIBRARY_DIR > settings.library_root > default), which
+        // snaps, board exports, recordings and the Library browser all use.
+        let settings_path = crate::settings::default_settings_path();
+        let settings = crate::settings::load_settings(&settings_path);
+        crate::library::init_active_library_root(&settings);
+        let library = crate::library::LibraryState::new(&crate::library::library_root());
         let session = CameraSession::start_auto();
         tracing::info!(
             camera = %session.camera_name(),
@@ -223,7 +235,6 @@ impl OpenMicroApp {
             status = ?session.status,
             "camera session started"
         );
-        let library = crate::library::LibraryState::new(&crate::library::library_root());
         Self {
             session,
             dark: true,
@@ -260,6 +271,9 @@ impl OpenMicroApp {
             library_ui: crate::library_ui::LibraryUi::default(),
             two_sided_library_synced_rev: 0,
             two_sided_was_open: false,
+            settings,
+            settings_path,
+            settings_ui: crate::settings_ui::SettingsUiState::default(),
         }
     }
 
@@ -412,6 +426,14 @@ impl OpenMicroApp {
     // -----------------------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        // The Settings window is modal-ish: Esc closes it (discarding the
+        // draft), everything else goes to the window's widgets.
+        if self.settings_ui.open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.close_settings_window();
+            }
+            return;
+        }
         // The two-sided alignment window owns the keyboard while it is open:
         // Esc closes it, everything else is ignored so captures/snaps do not
         // fire behind the window.
@@ -419,6 +441,15 @@ impl OpenMicroApp {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 self.two_sided.open = false;
             }
+            return;
+        }
+        // Cmd+, / Ctrl+, opens Settings (never while typing in a text field).
+        let open_settings = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::Comma)
+                | i.consume_key(Modifiers::CTRL, Key::Comma)
+        });
+        if open_settings && !ctx.egui_wants_keyboard_input() {
+            self.open_settings_window();
             return;
         }
         if ctx.egui_wants_keyboard_input() {
@@ -579,6 +610,7 @@ impl OpenMicroApp {
                         summary.frames_written
                     );
                     tracing::info!("{} ({detail})", title);
+                    self.library.mark_dirty();
                     self.toast(ToastKind::Success, title, Some(detail));
                 }
                 Err(e) => {
@@ -667,6 +699,8 @@ impl OpenMicroApp {
                 let detail = path.display().to_string();
                 tracing::info!("saved snap {detail}");
                 self.last_snap = Some(path);
+                // New captures land in the active library root -> rescan.
+                self.library.mark_dirty();
                 self.toast(ToastKind::Success, format!("Saved {name}"), Some(detail));
             }
             Err(e) => {
@@ -1128,6 +1162,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
         app.focus_only_ui(ui);
         app.ui_calibration_window(_ctx);
         app.ui_two_sided_window(_ctx);
+        app.ui_settings_window(_ctx);
         return;
     }
     app.ui_title_bar(ui);
@@ -1153,6 +1188,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     app.ui_central(ui);
     app.ui_calibration_window(_ctx);
     app.ui_two_sided_window(_ctx);
+    app.ui_settings_window(_ctx);
 }
 
 impl eframe::App for OpenMicroApp {

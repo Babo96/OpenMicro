@@ -112,7 +112,7 @@ impl OpenMicroApp {
                         }
                     }
 
-                    // Right-aligned cluster: quick actions, panel toggles, theme
+                    // Right-aligned cluster: quick actions, panel toggles, theme, settings
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
                         let theme_tip = if self.dark {
@@ -124,6 +124,23 @@ impl OpenMicroApp {
                             .clicked()
                         {
                             self.toggle_theme(ui.ctx());
+                        }
+                        let settings_open = self.settings_ui.open;
+                        if widgets::icon_button(
+                            ui,
+                            &p,
+                            Icon::Settings,
+                            "Settings — library folder, shortcuts",
+                            settings_open,
+                            vec2(28.0, 28.0),
+                        )
+                        .clicked()
+                        {
+                            if settings_open {
+                                self.close_settings_window();
+                            } else {
+                                self.open_settings_window();
+                            }
                         }
                         theme::vline(ui, &p, 20.0);
 

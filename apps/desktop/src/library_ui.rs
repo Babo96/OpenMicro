@@ -48,6 +48,11 @@ impl LibraryUi {
     fn prune_thumbs(&mut self, thumbs: &ThumbnailLoader) {
         self.thumbs.retain(|p, _| thumbs.is_loaded(p));
     }
+
+    /// Drop cached thumbnail textures (e.g. after the library root changed).
+    pub fn clear_thumbnails(&mut self) {
+        self.thumbs.clear();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -55,7 +60,7 @@ impl LibraryUi {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum BtnKind {
+pub(crate) enum BtnKind {
     Accent,
     Normal,
 }
@@ -63,7 +68,7 @@ enum BtnKind {
 /// Library button: pill-ish rounded rect with optional icon, accent or normal
 /// fill, disabled state. `width <= 0` uses the natural label width.
 #[allow(clippy::too_many_arguments)]
-fn lib_button(
+pub(crate) fn lib_button(
     ui: &mut Ui,
     p: &Palette,
     icon: Option<Icon>,
