@@ -5,9 +5,12 @@
 //! This only reads device metadata (`AVCaptureDeviceDiscoverySession` and
 //! `AVCaptureDevice.formats`) and does not require camera permission.
 
+#[cfg(target_os = "macos")]
 use om_camera::MacOsBackend;
+#[cfg(target_os = "macos")]
 use om_core::camera::CameraBackend;
 
+#[cfg(target_os = "macos")]
 fn main() {
     let backend = MacOsBackend::new();
     let devices = match backend.enumerate() {
@@ -45,4 +48,9 @@ fn main() {
             Err(e) => println!("  formats error: {e}"),
         }
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    println!("macos only");
 }
