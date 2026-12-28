@@ -158,6 +158,36 @@ fn small_primary_btn(ui: &mut Ui, p: &Palette, label: &str, enabled: bool) -> Re
     bs_button(ui, p, None, label, None, BtnKind::Accent, enabled, 0.0, 26.0)
 }
 
+/// Native Save-As dialog for board files (PNG / JSON exports). Starts in
+/// `default_dir` when it exists (otherwise its nearest existing ancestor, so a
+/// cancelled dialog leaves no trace) with `default_name` pre-filled, and
+/// appends `ext` when the chosen name has no extension. Only ever called from
+/// UI button handlers — cancel returns `None` and nothing is written.
+fn save_as_dialog(
+    title: &str,
+    default_dir: &std::path::Path,
+    default_name: &str,
+    filter_label: &str,
+    ext: &str,
+) -> Option<std::path::PathBuf> {
+    let start_dir = if default_dir.is_dir() {
+        default_dir.to_path_buf()
+    } else {
+        default_dir
+            .ancestors()
+            .find(|p| p.is_dir())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| default_dir.to_path_buf())
+    };
+    let chosen = rfd::FileDialog::new()
+        .set_title(title)
+        .set_directory(&start_dir)
+        .set_file_name(default_name)
+        .add_filter(filter_label, &[ext])
+        .save_file()?;
+    Some(crate::board_scan::ensure_extension(chosen, ext))
+}
+
 /// Fit `img_w × img_h` inside `area`, centred, keeping aspect ratio.
 fn contain_rect(area: Rect, img_w: u32, img_h: u32) -> Rect {
     let iw = img_w.max(1) as f32;
@@ -324,9 +354,29 @@ impl OpenMicroApp {
 
     pub fn board_scan_finish_side(&mut self) {
         let side = self.board_scan.active_side;
+        if self.board_scan.tile_count(side) == 0 {
+            self.toast(
+                ToastKind::Warning,
+                format!("Nothing to save on the {} side", side.lower()),
+                Some("Capture at least one tile first.".into()),
+            );
+            return;
+        }
         let dir = boards_dir();
         let slug = utc_slug();
-        match self.board_scan.finish_side(side, &dir, &slug) {
+        let default_name = format!("board_{}_{slug}.png", side.lower());
+        // Native Save-As dialog: the user picks folder + file name. Cancel
+        // returns without writing anything or touching the scan state.
+        let Some(chosen) = save_as_dialog(
+            &format!("Finish {} side · save PNG", side.label()),
+            &dir,
+            &default_name,
+            "PNG image",
+            "png",
+        ) else {
+            return;
+        };
+        match self.board_scan.finish_side_to(side, &chosen) {
             Ok(path) => {
                 self.toast(
                     ToastKind::Success,
@@ -1208,24 +1258,33 @@ impl OpenMicroApp {
             {
                 let dir = boards_dir();
                 let slug = utc_slug();
-                match self.two_sided.export_aligned_back(&dir, &slug) {
-                    Ok(path) => {
-                        if let Err(e) = crate::board_scan::record_library_export(
-                            &self.two_sided,
-                            Some(&path),
-                            None,
-                        ) {
-                            tracing::warn!("could not record export in the board manifest: {e}");
+                let default_name = format!("board_back_aligned_{slug}.png");
+                if let Some(chosen) = save_as_dialog(
+                    "Export aligned back PNG",
+                    &dir,
+                    &default_name,
+                    "PNG image",
+                    "png",
+                ) {
+                    match self.two_sided.export_aligned_back_to_path(&chosen) {
+                        Ok(path) => {
+                            if let Err(e) = crate::board_scan::record_library_export(
+                                &self.two_sided,
+                                Some(&path),
+                                None,
+                            ) {
+                                tracing::warn!("could not record export in the board manifest: {e}");
+                            }
+                            self.library.refresh_open_board();
+                            self.library.mark_dirty();
+                            self.toast(
+                                ToastKind::Success,
+                                "Aligned back exported",
+                                Some(path.display().to_string()),
+                            );
                         }
-                        self.library.refresh_open_board();
-                        self.library.mark_dirty();
-                        self.toast(
-                            ToastKind::Success,
-                            "Aligned back exported",
-                            Some(path.display().to_string()),
-                        );
+                        Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
                     }
-                    Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
                 }
             }
             if small_btn(ui, p, "Export overlay PNG", can_export)
@@ -1234,24 +1293,33 @@ impl OpenMicroApp {
             {
                 let dir = boards_dir();
                 let slug = utc_slug();
-                match self.two_sided.export_overlay(&dir, &slug) {
-                    Ok(path) => {
-                        if let Err(e) = crate::board_scan::record_library_export(
-                            &self.two_sided,
-                            None,
-                            Some(&path),
-                        ) {
-                            tracing::warn!("could not record export in the board manifest: {e}");
+                let default_name = format!("board_overlay_{slug}.png");
+                if let Some(chosen) = save_as_dialog(
+                    "Export overlay PNG",
+                    &dir,
+                    &default_name,
+                    "PNG image",
+                    "png",
+                ) {
+                    match self.two_sided.export_overlay_to_path(&chosen) {
+                        Ok(path) => {
+                            if let Err(e) = crate::board_scan::record_library_export(
+                                &self.two_sided,
+                                None,
+                                Some(&path),
+                            ) {
+                                tracing::warn!("could not record export in the board manifest: {e}");
+                            }
+                            self.library.refresh_open_board();
+                            self.library.mark_dirty();
+                            self.toast(
+                                ToastKind::Success,
+                                "Overlay exported",
+                                Some(path.display().to_string()),
+                            );
                         }
-                        self.library.refresh_open_board();
-                        self.library.mark_dirty();
-                        self.toast(
-                            ToastKind::Success,
-                            "Overlay exported",
-                            Some(path.display().to_string()),
-                        );
+                        Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
                     }
-                    Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
                 }
             }
             let can_json = can_export && self.two_sided.summary.is_some();
@@ -1261,13 +1329,24 @@ impl OpenMicroApp {
             {
                 let dir = boards_dir();
                 let slug = utc_slug();
-                match self.two_sided.save_alignment_json(&dir, &slug) {
-                    Ok(path) => self.toast(
-                        ToastKind::Success,
-                        "Alignment saved",
-                        Some(path.display().to_string()),
-                    ),
-                    Err(msg) => self.toast(ToastKind::Error, "Could not save alignment", Some(msg)),
+                let default_name = format!("board_alignment_{slug}.json");
+                if let Some(chosen) = save_as_dialog(
+                    "Save alignment JSON",
+                    &dir,
+                    &default_name,
+                    "JSON",
+                    "json",
+                ) {
+                    match self.two_sided.save_alignment_json_to_path(&chosen) {
+                        Ok(path) => self.toast(
+                            ToastKind::Success,
+                            "Alignment saved",
+                            Some(path.display().to_string()),
+                        ),
+                        Err(msg) => {
+                            self.toast(ToastKind::Error, "Could not save alignment", Some(msg))
+                        }
+                    }
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

@@ -629,17 +629,27 @@ impl BoardScanState {
     }
 
     /// Render a side's composite, save it as `board_<side>_<slug>.png` in
-    /// `dir`, and mark the side as finished.
+    /// `dir`, and mark the side as finished. (The UI uses the Save-As dialog +
+    /// [`BoardScanState::finish_side_to`]; this slug-named variant is kept for
+    /// tests and non-UI callers.)
+    #[allow(dead_code)]
     pub fn finish_side(&mut self, side: BoardSide, dir: &Path, slug: &str) -> Result<PathBuf, String> {
-        let img = self.side_composite(side)?;
         let path = unique_path(dir, &format!("board_{}_{slug}.png", side.lower()));
+        self.finish_side_to(side, &path)
+    }
+
+    /// Render a side's composite into exactly `path` (parent directories are
+    /// created) and mark the side as finished. No name de-duplication is done —
+    /// this is the path-explicit entry point behind the Save-As dialog.
+    pub fn finish_side_to(&mut self, side: BoardSide, path: &Path) -> Result<PathBuf, String> {
+        let img = self.side_composite(side)?;
         let (w, h) = (img.width, img.height);
         let rgba = img.rgba.clone();
-        save_rgba_png(w, h, rgba, &path)?;
+        save_rgba_png(w, h, rgba, path)?;
         let s = self.side_mut(side);
         s.cache_composite(img);
-        s.finished_path = Some(path.clone());
-        Ok(path)
+        s.finished_path = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 
     /// Recompute the overlap hint from the current live frame (no throttle).
@@ -1345,33 +1355,58 @@ impl TwoSidedState {
     }
 
     /// Full-resolution overlay export: aligned back (tinted cyan) over front.
+    /// (The UI uses [`TwoSidedState::export_overlay_to_path`].)
+    #[allow(dead_code)]
     pub fn export_overlay(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let path = unique_path(dir, &format!("board_overlay_{slug}.png"));
+        self.export_overlay_to_path(&path)
+    }
+
+    /// Overlay export written to exactly `path` (path-explicit entry point
+    /// behind the Save-As dialog). Creates parent directories.
+    pub fn export_overlay_to_path(&mut self, path: &Path) -> Result<PathBuf, String> {
         let (Some(front), Some(back), Some(t)) =
             (&self.front, &self.back, self.transform.as_ref())
         else {
             return Err("No front/back composite or transform yet.".into());
         };
-        let path = unique_path(dir, &format!("board_overlay_{slug}.png"));
-        export_overlay_to(front, back, t, self.opacity, &path)?;
-        self.last_export = Some(path.clone());
-        Ok(path)
+        export_overlay_to(front, back, t, self.opacity, path)?;
+        self.last_export = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 
     /// Full-resolution aligned back in the front frame (transparent elsewhere).
+    /// (The UI uses [`TwoSidedState::export_aligned_back_to_path`].)
+    #[allow(dead_code)]
     pub fn export_aligned_back(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let path = unique_path(dir, &format!("board_back_aligned_{slug}.png"));
+        self.export_aligned_back_to_path(&path)
+    }
+
+    /// Aligned-back export written to exactly `path` (path-explicit entry
+    /// point behind the Save-As dialog). Creates parent directories.
+    pub fn export_aligned_back_to_path(&mut self, path: &Path) -> Result<PathBuf, String> {
         let (Some(front), Some(back), Some(t)) =
             (&self.front, &self.back, self.transform.as_ref())
         else {
             return Err("No front/back composite or transform yet.".into());
         };
-        let path = unique_path(dir, &format!("board_back_aligned_{slug}.png"));
-        export_aligned_back_to(back, t, front.width, front.height, &path)?;
-        self.last_export = Some(path.clone());
-        Ok(path)
+        export_aligned_back_to(back, t, front.width, front.height, path)?;
+        self.last_export = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 
     /// Save the transform + summary as a JSON sidecar.
+    /// (The UI uses [`TwoSidedState::save_alignment_json_to_path`].)
+    #[allow(dead_code)]
     pub fn save_alignment_json(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let path = unique_path(dir, &format!("board_alignment_{slug}.json"));
+        self.save_alignment_json_to_path(&path)
+    }
+
+    /// Alignment JSON sidecar written to exactly `path` (path-explicit entry
+    /// point behind the Save-As dialog). Creates parent directories.
+    pub fn save_alignment_json_to_path(&mut self, path: &Path) -> Result<PathBuf, String> {
         let (Some(front), Some(back), Some(t), Some(summary)) = (
             &self.front,
             &self.back,
@@ -1390,15 +1425,16 @@ impl TwoSidedState {
         };
         let json = serde_json::to_string_pretty(&saved)
             .map_err(|e| format!("could not serialise alignment: {e}"))?;
-        let path = unique_path(dir, &format!("board_alignment_{slug}.json"));
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            }
         }
-        std::fs::write(&path, json)
+        std::fs::write(path, json)
             .map_err(|e| format!("could not write {}: {e}", path.display()))?;
-        self.last_export = Some(path.clone());
-        Ok(path)
+        self.last_export = Some(path.to_path_buf());
+        Ok(path.to_path_buf())
     }
 }
 
@@ -1597,6 +1633,7 @@ pub fn utc_slug() -> String {
 }
 
 /// `dir/name`, or `dir/<stem>_2.<ext>`, `_3`, … when the file already exists.
+#[allow(dead_code)]
 pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
     let mut path = dir.join(name);
     if !path.exists() {
@@ -1615,6 +1652,16 @@ pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
         if !path.exists() {
             return path;
         }
+    }
+    path
+}
+
+/// Give `path` the extension `ext` (without the dot) when it has none, so a
+/// Save-As dialog result like `my_board` still becomes `my_board.png`.
+pub fn ensure_extension(mut path: PathBuf, ext: &str) -> PathBuf {
+    let ext = ext.trim_start_matches('.');
+    if !ext.is_empty() && path.extension().is_none() {
+        path.set_extension(ext);
     }
     path
 }
@@ -2499,5 +2546,173 @@ mod tests {
         );
         assert!(!other.load_alignment(&bad));
         assert!(other.summary.is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Save-As (explicit chosen path) helpers
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn finish_side_to_explicit_path_and_manifest_paths() {
+        let root = temp_root("choosepath");
+        let outside = temp_root("chooseoutside");
+        let tiles = synthetic_tiles();
+        let mut st = BoardScanState::new();
+        let id = st.ensure_board_id(&root.join("boards"));
+        st.capture_tile(&tiles[0]).unwrap();
+        st.capture_tile(&tiles[1]).unwrap();
+
+        // Chosen path INSIDE the library root (nested folder, custom name).
+        let chosen = root.join("exports").join("my_front_scan.png");
+        let out = st.finish_side_to(BoardSide::Front, &chosen).unwrap();
+        assert_eq!(out, chosen, "written to exactly the chosen path");
+        assert!(chosen.is_file());
+        assert_eq!(
+            st.side(BoardSide::Front).finished_path.as_deref(),
+            Some(chosen.as_path())
+        );
+        let (cw, ch) = st.side(BoardSide::Front).session.canvas_size();
+        let (w, h) = image::image_dimensions(&chosen).unwrap();
+        assert_eq!((w, h), (cw, ch));
+        let rec = library::upsert_board_side(&root, &id, BoardSide::Front, &chosen, w, h).unwrap();
+        assert_eq!(
+            rec.front.as_ref().unwrap().path,
+            "exports/my_front_scan.png",
+            "inside the library root -> stored relative to root"
+        );
+        assert!(library::resolve_path(&root, &rec.front.as_ref().unwrap().path).is_file());
+
+        // Chosen path OUTSIDE the library root.
+        st.set_active_side(BoardSide::Back);
+        st.capture_tile(&tiles[0]).unwrap();
+        let chosen_back = outside.join("custom folder").join("my_board_back.png");
+        let out_back = st.finish_side_to(BoardSide::Back, &chosen_back).unwrap();
+        assert_eq!(out_back, chosen_back);
+        assert!(chosen_back.is_file(), "parent folders created at the chosen location");
+        let (bw, bh) = image::image_dimensions(&chosen_back).unwrap();
+        let rec =
+            library::upsert_board_side(&root, &id, BoardSide::Back, &chosen_back, bw, bh).unwrap();
+        let stored_back = rec.back.as_ref().unwrap().path.clone();
+        assert!(
+            Path::new(&stored_back).is_absolute(),
+            "outside the library root -> stored absolute: {stored_back}"
+        );
+        assert_eq!(library::resolve_path(&root, &stored_back), library::absolutize(&chosen_back));
+
+        // The Library still shows the board with both chosen files resolvable.
+        let idx = library::scan_library(&root);
+        assert_eq!(idx.boards.len(), 1);
+        let b = &idx.boards[0];
+        assert_eq!(b.sides_label(), "Front + Back");
+        assert!(library::resolve_path(&root, &b.front.as_ref().unwrap().path).is_file());
+        assert!(library::resolve_path(&root, &b.back.as_ref().unwrap().path).is_file());
+        let names: Vec<&str> = idx.images.iter().map(|i| i.name.as_str()).collect();
+        assert!(
+            !names.contains(&"my_front_scan.png"),
+            "the chosen front PNG is referenced as a side image, so it is not listed again: {names:?}"
+        );
+        assert!(!names.contains(&"my_board_back.png"), "file outside the root is not part of the index");
+
+        // The default (dialog-less) helper still keeps the old slug naming and
+        // unique collision suffix.
+        let p1 = st.finish_side(BoardSide::Front, &root.join("boards"), "20260102_030405").unwrap();
+        assert_eq!(p1.file_name().unwrap(), "board_front_20260102_030405.png");
+        assert_eq!(st.side(BoardSide::Front).finished_path.as_deref(), Some(p1.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn two_sided_exports_to_chosen_paths_and_manifest_paths() {
+        let root = temp_root("exports");
+        let outside = temp_root("exports_out");
+        let id = "board_20261228_121500_c0de";
+        write_test_png(&root.join("boards/front.png"), 120, 80, 1);
+        write_test_png(&root.join("boards/back.png"), 120, 80, 9);
+        library::upsert_board_side(&root, id, BoardSide::Front, &root.join("boards/front.png"), 120, 80).unwrap();
+        library::upsert_board_side(&root, id, BoardSide::Back, &root.join("boards/back.png"), 120, 80).unwrap();
+
+        let mut two = TwoSidedState::default();
+        two.prepare(
+            AlignImage::filled(120, 80, [40, 80, 120, 255]).unwrap(),
+            AlignImage::filled(120, 80, [20, 60, 100, 255]).unwrap(),
+            1,
+            2,
+        );
+        two.library_board = Some(LibraryBoardRef {
+            root: root.clone(),
+            board_id: id.to_string(),
+        });
+        two.manual.front_pts = vec![[10.0, 10.0], [100.0, 15.0], [50.0, 60.0]];
+        two.manual.back_pts = vec![[110.0, 10.0], [20.0, 15.0], [70.0, 60.0]];
+        two.apply_manual().unwrap();
+        let mut synced = two.alignment_rev;
+        sync_alignment_to_library(&two, &mut synced).unwrap();
+
+        // Chosen paths: aligned back inside the library root, overlay + JSON
+        // in a user-chosen folder outside it. All with custom names.
+        let aligned = root.join("exports").join("front_frame_back.png");
+        let overlay = outside.join("picked").join("overlay_final.png");
+        let json = outside.join("picked").join("alignment_info.json");
+        assert_eq!(two.export_aligned_back_to_path(&aligned).unwrap(), aligned);
+        assert_eq!(two.export_overlay_to_path(&overlay).unwrap(), overlay);
+        assert_eq!(two.save_alignment_json_to_path(&json).unwrap(), json);
+        assert!(aligned.is_file() && overlay.is_file() && json.is_file());
+        assert_eq!(two.last_export.as_deref(), Some(json.as_path()));
+        assert!(
+            !root.join("exports").join("front_frame_back_2.png").exists(),
+            "explicit path is not renamed or suffixed"
+        );
+        assert_eq!(image::image_dimensions(&aligned).unwrap(), (120, 80));
+        assert_eq!(image::image_dimensions(&overlay).unwrap(), (120, 80));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
+        assert!(parsed.get("transform").is_some());
+        assert!(parsed.get("summary").is_some());
+
+        // Manifest records the actual saved paths: relative inside root,
+        // absolute outside.
+        assert!(record_library_export(&two, Some(&aligned), Some(&overlay)).unwrap());
+        let rec = library::load_board_record(&root.join("boards"), id).unwrap();
+        assert_eq!(
+            rec.aligned_back_png.as_deref(),
+            Some("exports/front_frame_back.png"),
+            "inside library root -> relative"
+        );
+        let stored_overlay = rec.overlay_png.clone().unwrap();
+        assert!(
+            Path::new(&stored_overlay).is_absolute(),
+            "outside library root -> absolute: {stored_overlay}"
+        );
+        assert_eq!(library::resolve_path(&root, &stored_overlay), library::absolutize(&overlay));
+        assert!(library::resolve_path(&root, &stored_overlay).is_file());
+        assert!(library::resolve_path(&root, rec.aligned_back_png.as_deref().unwrap()).is_file());
+
+        // Library still lists the board; the inside-root export is an image,
+        // the outside overlay is not part of the index, side PNGs are excluded.
+        let idx = library::scan_library(&root);
+        assert_eq!(idx.boards.len(), 1);
+        assert_eq!(idx.boards[0].sides_label(), "Front + Back");
+        let names: Vec<&str> = idx.images.iter().map(|i| i.name.as_str()).collect();
+        assert!(names.contains(&"front_frame_back.png"));
+        assert!(!names.contains(&"overlay_final.png"));
+        assert!(!names.contains(&"front.png") && !names.contains(&"back.png"));
+
+        // Extension helper: only appends when the chosen name has none.
+        assert_eq!(
+            crate::board_scan::ensure_extension(PathBuf::from("/tmp/x/my_board"), "png"),
+            PathBuf::from("/tmp/x/my_board.png")
+        );
+        assert_eq!(
+            crate::board_scan::ensure_extension(PathBuf::from("/tmp/x/my_board.png"), "png"),
+            PathBuf::from("/tmp/x/my_board.png")
+        );
+        assert_eq!(
+            crate::board_scan::ensure_extension(PathBuf::from("/tmp/x/notes.v2"), "json"),
+            PathBuf::from("/tmp/x/notes.v2"),
+            "existing extension kept"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

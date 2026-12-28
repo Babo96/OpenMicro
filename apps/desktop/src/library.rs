@@ -2417,15 +2417,8 @@ mod tests {
         write_png(&root.join("boards").join("front.png"), 120, 80, 10);
         write_png(&root.join("boards").join("back.png"), 120, 80, 90);
         let id = "board_20261228_120000_beef".to_string();
-        let rec = upsert_board_side(
-            &root,
-            &id,
-            BoardSide::Front,
-            &root.join("boards/front.png"),
-            120,
-            80,
-        )
-        .unwrap();
+        upsert_board_side(&root, &id, BoardSide::Front, &root.join("boards/front.png"), 120, 80)
+            .unwrap();
         let rec = upsert_board_side(
             &root,
             &id,
