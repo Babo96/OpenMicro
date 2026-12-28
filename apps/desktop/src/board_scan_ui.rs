@@ -563,6 +563,60 @@ impl OpenMicroApp {
         self.board_scan_ui.invalidate_two_sided();
     }
 
+    /// Store the two-sided window's clean front + raw back views as the
+    /// Library board's sides (fixing boards whose sides were overlay exports)
+    /// and write the current alignment to the manifest.
+    pub fn store_alignment_views_in_library(&mut self) {
+        let dir = boards_dir();
+        let root = dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| dir.clone());
+        if self.two_sided.library_board.is_none() {
+            let board_id = self.board_scan.ensure_board_id(&dir);
+            self.two_sided.library_board = Some(crate::library::LibraryBoardRef {
+                root: root.clone(),
+                board_id,
+            });
+        }
+        let Some(lref) = self.two_sided.library_board.clone() else {
+            return;
+        };
+        match crate::board_scan::store_board_views_in_library(
+            &self.two_sided,
+            &lref.root,
+            &lref.board_id,
+        ) {
+            Ok((front_path, back_path)) => {
+                // Force-write the current alignment alongside the views.
+                let mut force_rev = self.two_sided.alignment_rev.wrapping_add(1);
+                if let Err(e) =
+                    crate::board_scan::sync_alignment_to_library(&self.two_sided, &mut force_rev)
+                {
+                    tracing::warn!("could not save alignment to the board manifest: {e}");
+                }
+                self.two_sided_library_synced_rev = self.two_sided.alignment_rev;
+                self.library.refresh();
+                self.library.refresh_open_board();
+                self.library.mark_dirty();
+                self.toast(
+                    ToastKind::Success,
+                    "Front & back views stored in Library",
+                    Some(format!(
+                        "{} · {}",
+                        front_path.display(),
+                        back_path.display()
+                    )),
+                );
+            }
+            Err(msg) => self.toast(
+                ToastKind::Error,
+                "Could not store the front/back views",
+                Some(msg),
+            ),
+        }
+    }
+
     /// Persist alignment changes made in the two-sided window to its library
     /// board manifest (no-op when not opened for a board or nothing changed).
     fn sync_two_sided_library(&mut self) {
@@ -1250,8 +1304,46 @@ impl OpenMicroApp {
                 && self.two_sided.transform.is_some()
                 && self.two_sided.front.is_some()
                 && self.two_sided.back.is_some();
+            let can_store = !busy && self.two_sided.front.is_some() && self.two_sided.back.is_some();
+            if small_btn(ui, p, "Store front & back in Library", can_store)
+                .on_hover_text("Saves the clean (untinted) front and raw back views to this board in the Library and records the current alignment. Library's Front/Back tabs then show the natural images; the cyan overlay is only applied live in the Aligned view.")
+                .clicked()
+            {
+                self.store_alignment_views_in_library();
+            }
+            if small_btn(ui, p, "Export front PNG", can_export)
+                .on_hover_text("Clean (untinted) full-resolution front view.")
+                .clicked()
+            {
+                let dir = boards_dir();
+                let slug = utc_slug();
+                let default_name = format!("board_front_{slug}.png");
+                if let Some(chosen) = save_as_dialog(
+                    "Export front PNG",
+                    &dir,
+                    &default_name,
+                    "PNG image",
+                    "png",
+                ) {
+                    let res = match self.two_sided.front.as_ref() {
+                        Some(front) => crate::board_scan::export_front_to(front, &chosen),
+                        None => Err("No front image in the alignment window.".to_string()),
+                    };
+                    match res {
+                        Ok(()) => {
+                            self.two_sided.last_export = Some(chosen.clone());
+                            self.toast(
+                                ToastKind::Success,
+                                "Front exported",
+                                Some(chosen.display().to_string()),
+                            );
+                        }
+                        Err(msg) => self.toast(ToastKind::Error, "Export failed", Some(msg)),
+                    }
+                }
+            }
             if small_btn(ui, p, "Export aligned back PNG", can_export)
-                .on_hover_text("Full-resolution back side warped into the front frame (transparent elsewhere).")
+                .on_hover_text("Clean (untinted) aligned back view warped into the front frame (transparent elsewhere).")
                 .clicked()
             {
                 let dir = boards_dir();
@@ -1285,8 +1377,8 @@ impl OpenMicroApp {
                     }
                 }
             }
-            if small_btn(ui, p, "Export overlay PNG", can_export)
-                .on_hover_text("Full-resolution front with the aligned back tinted cyan at the current opacity.")
+            if small_btn(ui, p, "Export overlay preview PNG", can_export)
+                .on_hover_text("Preview export: front with the aligned back tinted cyan at the current opacity. This contains the blue overlay — do not use it as a board side; use Store front & back in Library or the clean front/back exports instead.")
                 .clicked()
             {
                 let dir = boards_dir();

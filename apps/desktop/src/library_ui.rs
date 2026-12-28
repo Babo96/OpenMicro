@@ -947,6 +947,7 @@ enum BoardAction {
     None,
     Back,
     Align,
+    ReplaceSide(crate::board_scan::BoardSide),
 }
 
 /// Gallery card data (owned so the index can be mutated while drawing).
@@ -1008,6 +1009,11 @@ impl OpenMicroApp {
                         self.library.viewer = LibraryViewer::Board(v);
                         self.open_two_sided_for_board(&id);
                     }
+                    BoardAction::ReplaceSide(side) => {
+                        let id = v.board_id().to_string();
+                        self.library.viewer = LibraryViewer::Board(v);
+                        self.library_replace_side(&id, side);
+                    }
                     BoardAction::None => {
                         self.library.viewer = LibraryViewer::Board(v);
                     }
@@ -1021,6 +1027,52 @@ impl OpenMicroApp {
             }
         }
         self.ui_library_pairing_window(&ctx);
+    }
+
+    /// Replace one side image of a Library board with a file chosen by the
+    /// user (e.g. to repair a board paired with overlay/aligned exports).
+    fn library_replace_side(&mut self, board_id: &str, side: crate::board_scan::BoardSide) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Choose {} image", side.label().to_lowercase()))
+            .add_filter("Images", &["png", "jpg", "jpeg", "tif", "tiff", "webp", "bmp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let dims = match image::image_dimensions(&path) {
+            Ok(d) => d,
+            Err(e) => {
+                self.toast(
+                    ToastKind::Error,
+                    "Could not read that image",
+                    Some(e.to_string()),
+                );
+                return;
+            }
+        };
+        match crate::library::upsert_board_side(
+            &self.library.root,
+            board_id,
+            side,
+            &path,
+            dims.0,
+            dims.1,
+        ) {
+            Ok(_) => {
+                self.library.refresh();
+                self.library.refresh_open_board();
+                self.library.mark_dirty();
+                self.toast(
+                    ToastKind::Success,
+                    format!("{} image replaced", side.label()),
+                    Some(format!(
+                        "{} — re-run Align sides if the alignment changed.",
+                        path.display()
+                    )),
+                );
+            }
+            Err(e) => self.toast(ToastKind::Error, "Could not replace the image", Some(e)),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1566,6 +1618,22 @@ impl OpenMicroApp {
                         } else {
                             "Both a front and a back image are needed to align"
                         };
+                        if let Some(side) = match v.view {
+                            BoardSideView::Front => Some(crate::board_scan::BoardSide::Front),
+                            BoardSideView::Back => Some(crate::board_scan::BoardSide::Back),
+                            BoardSideView::Aligned => None,
+                        } {
+                            let label = format!("Replace {}…", side.label().to_lowercase());
+                            if lib_button(ui, &p, None, &label, BtnKind::Normal, true, 28.0, 0.0)
+                                .on_hover_text(format!(
+                                    "Pick a different file for the {} side of this board",
+                                    side.label().to_lowercase()
+                                ))
+                                .clicked()
+                            {
+                                action = BoardAction::ReplaceSide(side);
+                            }
+                        }
                         if lib_button(
                             ui,
                             &p,
@@ -2100,6 +2168,20 @@ impl OpenMicroApp {
             .iter()
             .map(|i| (i.path.clone(), i.name.clone(), i.rel.clone()))
             .collect();
+        let export_pick = |p: &Option<PathBuf>| -> Option<String> {
+            p.as_ref().and_then(|path| {
+                images.iter().find(|(pp, _, _)| pp == path).and_then(|(_, name, _)| {
+                    let n = name.to_ascii_lowercase();
+                    if n.contains("overlay") || n.contains("back_aligned") || n.contains("two_sided") {
+                        Some(name.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+        };
+        let export_front = export_pick(&self.library.pair_front);
+        let export_back = export_pick(&self.library.pair_back);
         let mut open = true;
         let mut create = false;
         let mut cancel = false;
@@ -2209,6 +2291,27 @@ impl OpenMicroApp {
                     ("Pick both images", p.text_faint)
                 };
                 ui.label(RichText::new(status_text).size(10.5).color(status_color));
+                let mut warned_sides: Vec<&str> = Vec::new();
+                if export_front.is_some() {
+                    warned_sides.push("Front");
+                }
+                if export_back.is_some() {
+                    warned_sides.push("Back");
+                }
+                if !warned_sides.is_empty() {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} picks an overlay/aligned export: `board_overlay_*` already contains the cyan-tinted back and `board_back_aligned_*` is already warped into the front frame. Pair raw front/back captures instead, or use “Store front & back in Library” from the alignment window.",
+                                warned_sides.join(" and ")
+                            ))
+                            .size(10.5)
+                            .color(p.warning),
+                        )
+                        .wrap(),
+                    );
+                }
                 ui.add_space(10.0);
                 ui.separator();
                 ui.add_space(6.0);

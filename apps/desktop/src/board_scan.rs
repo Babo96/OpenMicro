@@ -1933,6 +1933,59 @@ pub fn export_aligned_back_to(
     save_rgba_png(warped.width, warped.height, warped.rgba, path)
 }
 
+/// Clean (untinted) front view written to `path`.
+pub fn export_front_to(front: &AlignImage, path: &Path) -> Result<(), String> {
+    save_rgba_png(front.width, front.height, front.rgba.clone(), path)
+}
+
+/// Store the two-sided window's clean views on its Library board: the raw
+/// (untinted, unwarped) front and back composites are saved as
+/// `boards/<board_id>_front.png` / `boards/<board_id>_back.png` and registered
+/// as the board's sides, so Library's Front / Back tabs show the natural images
+/// while the Aligned tab applies the overlay/tint at view time.
+///
+/// This also repairs boards whose side images were previously overlay or
+/// aligned-back exports. The alignment transform itself is saved separately by
+/// [`sync_alignment_to_library`].
+pub fn store_board_views_in_library(
+    two: &TwoSidedState,
+    root: &Path,
+    board_id: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let front = two
+        .front
+        .as_ref()
+        .ok_or_else(|| "No front image in the alignment window.".to_string())?;
+    let back = two
+        .back
+        .as_ref()
+        .ok_or_else(|| "No back image in the alignment window.".to_string())?;
+    let boards = library::boards_dir_in(root);
+    std::fs::create_dir_all(&boards)
+        .map_err(|e| format!("could not create {}: {e}", boards.display()))?;
+    let front_path = boards.join(format!("{board_id}_front.png"));
+    let back_path = boards.join(format!("{board_id}_back.png"));
+    save_rgba_png(front.width, front.height, front.rgba.clone(), &front_path)?;
+    save_rgba_png(back.width, back.height, back.rgba.clone(), &back_path)?;
+    library::upsert_board_side(
+        root,
+        board_id,
+        BoardSide::Front,
+        &front_path,
+        front.width,
+        front.height,
+    )?;
+    library::upsert_board_side(
+        root,
+        board_id,
+        BoardSide::Back,
+        &back_path,
+        back.width,
+        back.height,
+    )?;
+    Ok((front_path, back_path))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3136,5 +3189,60 @@ mod tests {
             two.manual.front_view.fit && two.manual.back_view.fit,
             "prepare resets pane views to fit"
         );
+    }
+
+    #[test]
+    fn store_views_in_library_writes_clean_sides_and_exports_are_untinted() {
+        let root = temp_root("storeviews");
+        let id = "board_20261228_130000_beef";
+        let front = AlignImage::filled(40, 30, [30, 120, 40, 255]).unwrap();
+        let back = AlignImage::filled(40, 30, [200, 90, 30, 255]).unwrap();
+        let mut two = TwoSidedState::default();
+        two.prepare(front, back, 1, 2);
+
+        let (fp, bp) = store_board_views_in_library(&two, &root, id).unwrap();
+        assert!(fp.is_file() && bp.is_file());
+        let rec = library::load_board_record(&library::boards_dir_in(&root), id).unwrap();
+        assert!(rec.front.is_some() && rec.back.is_some());
+        assert_eq!(rec.front.as_ref().unwrap().width, 40);
+        assert_eq!(rec.back.as_ref().unwrap().height, 30);
+
+        // Saved back side is the raw (untinted) back: orange-ish, no cyan.
+        let saved = image::open(&bp).unwrap().to_rgba8();
+        let px = *saved.get_pixel(10, 10);
+        assert!(px[0] > 150 && px[1] < 120 && px[2] < 70, "back side tinted? {px:?}");
+
+        // Clean aligned-back export: natural colours (not cyan).
+        let aligned_path = root.join("aligned.png");
+        let t = om_align::MirrorTransform::identity_mirrored(40.0);
+        export_aligned_back_to(two.back.as_ref().unwrap(), &t, 40, 30, &aligned_path).unwrap();
+        let al = image::open(&aligned_path).unwrap().to_rgba8();
+        let ap = *al
+            .pixels()
+            .find(|p| p[3] > 200)
+            .expect("some opaque pixel in aligned back");
+        assert!(ap[0] > 150 && ap[2] < 70, "aligned back should be natural colour, got {ap:?}");
+
+        // Clean front export: natural front colour.
+        let front_path = root.join("front.png");
+        export_front_to(two.front.as_ref().unwrap(), &front_path).unwrap();
+        let fr = image::open(&front_path).unwrap().to_rgba8();
+        let fpix = *fr.get_pixel(5, 5);
+        assert!(fpix[1] > 100 && fpix[0] < 60, "front export colour changed: {fpix:?}");
+
+        // Overlay preview export is cyan tinted by design.
+        let overlay_path = root.join("overlay.png");
+        export_overlay_to(
+            two.front.as_ref().unwrap(),
+            two.back.as_ref().unwrap(),
+            &t,
+            1.0,
+            &overlay_path,
+        )
+        .unwrap();
+        let ov = image::open(&overlay_path).unwrap().to_rgba8();
+        let p = *ov.get_pixel(20, 15);
+        assert!(p[3] > 200 && p[2] > p[0], "overlay preview should be cyan tinted, got {p:?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
