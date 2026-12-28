@@ -6,6 +6,7 @@ members = [
     "crates/om-ctrl",
     "crates/om-camera",
     "crates/om-image",
+    "crates/om-align",
     "crates/om-annotate",
     "crates/om-measure",
     "crates/om-record",
