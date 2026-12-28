@@ -1,0 +1,758 @@
+//! Host tests for the om-stitch engine using synthetic PCB imagery only.
+
+use om_stitch::synthetic::{crop_tile, generate_pcb, smooth_texture, tile_to_board_matrix};
+use om_stitch::{
+    phase_correlation_shift, AlignmentMethod, BlendMode, Mat3, RgbaImage, StitchConfig,
+    StitchError, StitchSession,
+};
+
+const BOARD_W: u32 = 2600;
+const BOARD_H: u32 = 1800;
+const TILE_W: u32 = 1100;
+const TILE_H: u32 = 760;
+
+fn mat_mul(a: &Mat3, b: &Mat3) -> Mat3 {
+    let mut out = [[0.0; 3]; 3];
+    for (r, row) in out.iter_mut().enumerate() {
+        for (c, cell) in row.iter_mut().enumerate() {
+            *cell = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+fn mat_apply(m: &Mat3, x: f64, y: f64) -> (f64, f64) {
+    (
+        m[0][0] * x + m[0][1] * y + m[0][2],
+        m[1][0] * x + m[1][1] * y + m[1][2],
+    )
+}
+
+fn mat_inv_t(m: &Mat3) -> Mat3 {
+    let det = m[0][0] * m[1][1] - m[0][1] * m[1][0];
+    let (i00, i01, i10, i11) = (m[1][1] / det, -m[0][1] / det, -m[1][0] / det, m[0][0] / det);
+    [
+        [i00, i01, -(i00 * m[0][2] + i01 * m[1][2])],
+        [i10, i11, -(i10 * m[0][2] + i11 * m[1][2])],
+        [0.0, 0.0, 1.0],
+    ]
+}
+
+fn sample_board(board: &RgbaImage, x: f64, y: f64) -> [f64; 3] {
+    let (w, h) = (board.width as usize, board.height as usize);
+    let x = x.clamp(0.0, (w - 1) as f64);
+    let y = y.clamp(0.0, (h - 1) as f64);
+    let x0 = x.floor() as usize;
+    let y0 = y.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = x - x0 as f64;
+    let fy = y - y0 as f64;
+    let mut out = [0.0; 3];
+    for (c, o) in out.iter_mut().enumerate() {
+        let a = board.rgba[(y0 * w + x0) * 4 + c] as f64 * (1.0 - fx)
+            + board.rgba[(y0 * w + x1) * 4 + c] as f64 * fx;
+        let b = board.rgba[(y1 * w + x0) * 4 + c] as f64 * (1.0 - fx)
+            + board.rgba[(y1 * w + x1) * 4 + c] as f64 * fx;
+        *o = a * (1.0 - fy) + b * fy;
+    }
+    out
+}
+
+/// Bounding box (origin + size) of tile footprints under the given transforms.
+fn expected_bounds(transforms: &[Mat3], w: u32, h: u32) -> (i64, i64, u32, u32) {
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for t in transforms {
+        for (x, y) in [
+            (-0.5, -0.5),
+            (w as f64 - 0.5, -0.5),
+            (w as f64 - 0.5, h as f64 - 0.5),
+            (-0.5, h as f64 - 0.5),
+        ] {
+            let (u, v) = mat_apply(t, x, y);
+            min_x = min_x.min(u);
+            min_y = min_y.min(v);
+            max_x = max_x.max(u);
+            max_y = max_y.max(v);
+        }
+    }
+    let ox = (min_x - 1e-6).ceil() as i64;
+    let oy = (min_y - 1e-6).ceil() as i64;
+    let lx = (max_x + 1e-6).floor() as i64;
+    let ly = (max_y + 1e-6).floor() as i64;
+    (ox, oy, (lx - ox + 1) as u32, (ly - oy + 1) as u32)
+}
+
+struct TileSpec {
+    cx: f64,
+    cy: f64,
+    rot: f64,
+    exposure: f32,
+}
+
+fn snake_specs() -> Vec<TileSpec> {
+    vec![
+        TileSpec {
+            cx: 550.0,
+            cy: 380.0,
+            rot: 0.4,
+            exposure: 1.0,
+        },
+        TileSpec {
+            cx: 1250.0,
+            cy: 380.0,
+            rot: -0.8,
+            exposure: 1.08,
+        },
+        TileSpec {
+            cx: 1950.0,
+            cy: 380.0,
+            rot: 1.1,
+            exposure: 0.93,
+        },
+        TileSpec {
+            cx: 1950.0,
+            cy: 860.0,
+            rot: -0.6,
+            exposure: 1.06,
+        },
+        TileSpec {
+            cx: 1250.0,
+            cy: 860.0,
+            rot: 0.9,
+            exposure: 0.92,
+        },
+        TileSpec {
+            cx: 550.0,
+            cy: 860.0,
+            rot: -1.2,
+            exposure: 1.10,
+        },
+    ]
+}
+
+fn run_snake(session: &mut StitchSession, board: &RgbaImage, specs: &[TileSpec]) -> Vec<Mat3> {
+    let mut gts = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        let gt = tile_to_board_matrix(s.cx, s.cy, TILE_W, TILE_H, s.rot, 1.0);
+        let tile = crop_tile(board, s.cx, s.cy, TILE_W, TILE_H, s.rot, 1.0, s.exposure);
+        let t0 = std::time::Instant::now();
+        let p = session
+            .add_tile(tile)
+            .unwrap_or_else(|e| panic!("tile {i} failed to align: {e}"));
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "tile {i}: matched_with={:?} method={} inliers={} conf={:.2} overlap={:.2} \
+             t=({:.2},{:.2}) rot={:.3}deg gain={:?} ({:.0} ms)",
+            p.matched_with,
+            p.method,
+            p.inliers,
+            p.confidence,
+            p.overlap_fraction,
+            p.translation_px.0,
+            p.translation_px.1,
+            p.rotation_deg,
+            p.exposure_gain,
+            ms
+        );
+        if i == 0 {
+            assert_eq!(p.matched_with, None);
+            assert_eq!(p.method, AlignmentMethod::Identity);
+            assert_eq!(
+                p.transform,
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+            );
+            assert_eq!(p.translation_px, (0.0, 0.0));
+            assert_eq!(p.exposure_gain, [1.0, 1.0, 1.0]);
+            assert_eq!(p.confidence, 1.0);
+        } else {
+            assert_eq!(
+                p.matched_with,
+                Some(i - 1),
+                "tile {i} should align to its predecessor"
+            );
+            assert!(p.inliers >= 12, "tile {i}: only {} inliers", p.inliers);
+            assert!(p.confidence >= 0.4, "tile {i}: confidence {}", p.confidence);
+            assert!(
+                p.overlap_fraction >= 0.25,
+                "tile {i}: overlap {}",
+                p.overlap_fraction
+            );
+
+            // Ground-truth relative transform: previous tile -> this tile.
+            let prev_gt = &gts[i - 1];
+            let rel_gt = mat_mul(&mat_inv_t(prev_gt), &gt);
+            let gt_tx = rel_gt[0][2];
+            let gt_ty = rel_gt[1][2];
+            let gt_rot = rel_gt[1][0].atan2(rel_gt[0][0]).to_degrees();
+            let dt = ((p.translation_px.0 - gt_tx).powi(2) + (p.translation_px.1 - gt_ty).powi(2))
+                .sqrt();
+            let dr = (p.rotation_deg - gt_rot).abs();
+            eprintln!("   vs gt: translation error {dt:.3} px, rotation error {dr:.4} deg");
+            if std::env::var("STITCH_DEBUG").is_ok() {
+                let rel = mat_mul(
+                    &mat_inv_t(&session.placements()[i - 1].transform),
+                    &session.placements()[i].transform,
+                );
+                eprintln!("   est rel: {:?}\n   gt  rel: {:?}", rel, rel_gt);
+            }
+            assert!(dt < 3.0, "tile {i}: translation error {dt:.3} px");
+            assert!(dr < 0.7, "tile {i}: rotation error {dr:.4} deg");
+        }
+        gts.push(gt);
+    }
+    gts
+}
+
+#[test]
+fn snake_stitch_recovers_board() {
+    let board = generate_pcb(BOARD_W, BOARD_H, 0xC0FFEE);
+    let specs = snake_specs();
+    let cfg = StitchConfig::default();
+    let mut session = StitchSession::new(cfg.clone());
+    let gts = run_snake(&mut session, &board, &specs);
+
+    assert_eq!(session.tile_count(), 6);
+    assert_eq!(session.placements().len(), 6);
+    assert_eq!(session.tiles().len(), 6);
+    assert_eq!(session.tiles()[0].image.width, TILE_W);
+
+    // Most alignments should use the feature path (phase correlation is a fallback).
+    let feature_count = session
+        .placements()
+        .iter()
+        .filter(|p| p.method == AlignmentMethod::Features)
+        .count();
+    assert!(
+        feature_count >= 4,
+        "only {feature_count} feature alignments"
+    );
+
+    // Exposure gains: tile 1 is 8 % brighter, so its gain should be ~1/1.08.
+    let g1 = session.placements()[1].exposure_gain;
+    let expected = 1.0 / 1.08;
+    assert!(
+        (g1[0] - expected).abs() < 0.06
+            && (g1[1] - expected).abs() < 0.06
+            && (g1[2] - expected).abs() < 0.06,
+        "tile 1 gain {g1:?}, expected ~{expected:.3}"
+    );
+
+    // Canvas size within a few pixels of the ground-truth bounds (in tile-0 frame).
+    let inv_gt0 = mat_inv_t(&gts[0]);
+    let rel_gts: Vec<Mat3> = gts.iter().map(|g| mat_mul(&inv_gt0, g)).collect();
+    let (eox, eoy, ew, eh) = expected_bounds(&rel_gts, TILE_W, TILE_H);
+    let (cw, ch) = session.canvas_size();
+    let (ox, oy) = session.canvas_origin();
+    eprintln!(
+        "canvas: session {cw}x{ch} origin ({ox},{oy}); expected {ew}x{eh} origin ({eox},{eoy})"
+    );
+    assert!(
+        (cw as i64 - ew as i64).abs() <= 4,
+        "canvas width {cw} vs {ew}"
+    );
+    assert!(
+        (ch as i64 - eh as i64).abs() <= 4,
+        "canvas height {ch} vs {eh}"
+    );
+    assert!((ox - eox).abs() <= 4, "canvas origin x {ox} vs {eox}");
+    assert!((oy - eoy).abs() <= 4, "canvas origin y {oy} vs {eoy}");
+
+    // Render and compare with the ground-truth board over covered pixels.
+    let t0 = std::time::Instant::now();
+    let rendered = session.render().expect("render");
+    let render_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "render: {}x{} ({:.2} MPix) in {:.0} ms",
+        rendered.width,
+        rendered.height,
+        rendered.width as f64 * rendered.height as f64 / 1e6,
+        render_ms
+    );
+    assert_eq!((rendered.width, rendered.height), (cw, ch));
+
+    let exposure0 = specs[0].exposure as f64;
+    let mut sum_abs = 0f64;
+    let mut n = 0u64;
+    let mut transparent = 0u64;
+    let (mut sx, mut sy, mut sxx, mut syy, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for cy in 0..rendered.height {
+        for cx in 0..rendered.width {
+            let p = rendered.pixel(cx, cy).unwrap();
+            if p[3] == 0 {
+                transparent += 1;
+                continue;
+            }
+            assert_eq!(p[3], 255, "covered pixel must be opaque");
+            let (bx, by) = mat_apply(&gts[0], cx as f64 + ox as f64, cy as f64 + oy as f64);
+            let gt = sample_board(&board, bx, by);
+            let mut lr = 0.0;
+            let mut lg = 0.0;
+            for c in 0..3 {
+                let diff = (p[c] as f64 - gt[c] * exposure0).abs();
+                sum_abs += diff;
+                n += 1;
+                lr += p[c] as f64;
+                lg += gt[c] * exposure0;
+            }
+            let (lr, lg) = (lr / 3.0, lg / 3.0);
+            sx += lr;
+            sy += lg;
+            sxx += lr * lr;
+            syy += lg * lg;
+            sxy += lr * lg;
+        }
+    }
+    let covered = (rendered.width as u64 * rendered.height as u64 - transparent) as f64;
+    assert!(covered > 0.5 * rendered.width as f64 * rendered.height as f64);
+    let mae = sum_abs / n as f64;
+    let cov = covered * sxy - sx * sy;
+    let ncc = cov / ((covered * sxx - sx * sx).sqrt() * (covered * syy - sy * sy).sqrt());
+    eprintln!("ground-truth comparison: MAE {mae:.2}/255, NCC {ncc:.4} over {covered:.0} px");
+    assert!(mae < 10.0, "mean absolute error {mae:.2}");
+    assert!(ncc > 0.93, "NCC {ncc:.4}");
+
+    // Uncovered bottom strip (below tile row 2) must be transparent.
+    let bottom_y = rendered.height - 2;
+    assert_eq!(rendered.pixel(rendered.width / 2, bottom_y).unwrap()[3], 0);
+
+    // Preview is downscaled to fit max_dim and keeps aspect ratio.
+    let preview = session.render_preview(512).expect("preview");
+    assert_eq!(preview.width.max(preview.height), 512);
+    let aspect = rendered.width as f64 / rendered.height as f64;
+    let p_aspect = preview.width as f64 / preview.height as f64;
+    assert!(
+        (aspect - p_aspect).abs() < 0.02,
+        "preview aspect {p_aspect} vs {aspect}"
+    );
+    // A max_dim larger than the canvas returns the full-resolution image.
+    let full = session.render_preview(10_000).expect("preview full");
+    assert_eq!((full.width, full.height), (rendered.width, rendered.height));
+}
+
+#[test]
+fn phase_correlation_recovers_known_shift() {
+    let board = generate_pcb(1500, 1100, 7);
+    // b's crop centre is shifted by (+30, -20) board pixels relative to a's,
+    // so b's content equals a shifted by (-30, +20).
+    let a = crop_tile(&board, 700.0, 550.0, 512, 400, 0.0, 1.0, 1.0);
+    let b = crop_tile(&board, 730.0, 530.0, 512, 400, 0.0, 1.0, 1.0);
+    let est = phase_correlation_shift(&a, &b).expect("phase estimate");
+    eprintln!(
+        "phase shift: ({:.3}, {:.3}) peak_ratio {:.2} ncc {:.4}",
+        est.shift_x, est.shift_y, est.peak_ratio, est.ncc
+    );
+    assert!((est.shift_x + 30.0).abs() < 0.5, "shift_x {}", est.shift_x);
+    assert!((est.shift_y - 20.0).abs() < 0.5, "shift_y {}", est.shift_y);
+    assert!(est.ncc > 0.8, "ncc {}", est.ncc);
+    assert!(est.peak_ratio > 2.0, "peak ratio {}", est.peak_ratio);
+
+    // Fractional sub-pixel shift.
+    let c = crop_tile(&board, 700.0 + 12.4, 550.0 - 7.3, 512, 400, 0.0, 1.0, 1.0);
+    let est2 = phase_correlation_shift(&a, &c).expect("subpixel phase estimate");
+    eprintln!(
+        "subpixel phase shift: ({:.3}, {:.3})",
+        est2.shift_x, est2.shift_y
+    );
+    assert!(
+        (est2.shift_x + 12.4).abs() < 0.4,
+        "shift_x {}",
+        est2.shift_x
+    );
+    assert!((est2.shift_y - 7.3).abs() < 0.4, "shift_y {}", est2.shift_y);
+}
+
+#[test]
+fn low_texture_tiles_fall_back_to_phase_correlation() {
+    let board = smooth_texture(900, 700, 11);
+    let (tw, th) = (640u32, 480u32);
+    let (c0x, c0y) = (450.0, 350.0);
+    let (c1x, c1y) = (530.0, 395.0); // +80, +45
+    let t0 = crop_tile(&board, c0x, c0y, tw, th, 0.0, 1.0, 0.95);
+    let t1 = crop_tile(&board, c1x, c1y, tw, th, 0.0, 1.0, 1.07);
+
+    let mut session = StitchSession::new(StitchConfig::default());
+    session.add_tile(t0).unwrap();
+    let p1 = session
+        .add_tile(t1)
+        .expect("phase fallback should align low-texture tiles");
+    eprintln!(
+        "fallback: method={} matched_with={:?} t=({:.3},{:.3}) rot={:.3} overlap={:.2} conf={:.2}",
+        p1.method,
+        p1.matched_with,
+        p1.translation_px.0,
+        p1.translation_px.1,
+        p1.rotation_deg,
+        p1.overlap_fraction,
+        p1.confidence
+    );
+    assert_eq!(p1.method, AlignmentMethod::PhaseCorrelation);
+    assert_eq!(p1.matched_with, Some(0));
+    assert_eq!(p1.inliers, 0);
+    // mapping new -> ref: p_ref = p_new + (80, 45)
+    assert!(
+        (p1.translation_px.0 - 80.0).abs() < 1.5,
+        "tx {}",
+        p1.translation_px.0
+    );
+    assert!(
+        (p1.translation_px.1 - 45.0).abs() < 1.5,
+        "ty {}",
+        p1.translation_px.1
+    );
+    assert!(p1.rotation_deg.abs() < 0.05);
+    assert!(p1.confidence > 0.3, "confidence {}", p1.confidence);
+    // Overlap = (640-80) * (480-45) / (640*480) = 0.793
+    assert!(
+        (p1.overlap_fraction - 0.793).abs() < 0.02,
+        "overlap {}",
+        p1.overlap_fraction
+    );
+
+    // Exposure compensation still applies on the phase path.
+    let g = p1.exposure_gain;
+    let expected = 0.95 / 1.07;
+    assert!(
+        (g[0] - expected).abs() < 0.05
+            && (g[1] - expected).abs() < 0.05
+            && (g[2] - expected).abs() < 0.05,
+        "gain {g:?} expected ~{expected:.3}"
+    );
+
+    let (cw, ch) = session.canvas_size();
+    assert_eq!((cw, ch), (720, 525));
+    let rendered = session.render().expect("render");
+    assert_eq!((rendered.width, rendered.height), (cw, ch));
+    assert_eq!(rendered.pixel(0, 0).unwrap()[3], 255);
+    assert_eq!(rendered.pixel(cw - 1, ch - 1).unwrap()[3], 255);
+}
+
+#[test]
+fn rejects_unrelated_tiles_and_keeps_session_state() {
+    let board_a = generate_pcb(1200, 900, 0x1111);
+    let board_b = generate_pcb(1200, 900, 0x9999);
+    let (tw, th) = (600u32, 450u32);
+
+    let mut session = StitchSession::new(StitchConfig::default());
+    let a = crop_tile(&board_a, 600.0, 450.0, tw, th, 0.0, 1.0, 1.0);
+    session.add_tile(a).unwrap();
+    let before_placements = session.placements().to_vec();
+    assert_eq!(session.tile_count(), 1);
+
+    // A tile from a completely different board must be rejected.
+    let b = crop_tile(&board_b, 600.0, 450.0, tw, th, 0.0, 1.0, 1.0);
+    let err = session
+        .add_tile(b)
+        .expect_err("unrelated board must not align");
+    eprintln!("unrelated board error: {err}");
+    assert!(matches!(
+        err,
+        StitchError::NoOverlap | StitchError::Unreliable { .. } | StitchError::TooFewFeatures(_)
+    ));
+    assert_eq!(session.tile_count(), 1);
+    assert_eq!(session.placements(), &before_placements[..]);
+    assert_eq!(session.canvas_size(), (600, 450));
+
+    // Uniform random noise tiles must be rejected too.
+    let mut state = 0xDEAD_BEEF_CAFE_F00Du64;
+    let mut noise = vec![0u8; (tw * th * 4) as usize];
+    for chunk in noise.as_chunks_mut::<4>().0 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *chunk = [
+            (state & 0xFF) as u8,
+            ((state >> 8) & 0xFF) as u8,
+            ((state >> 16) & 0xFF) as u8,
+            255,
+        ];
+    }
+    let noise_img = RgbaImage::new(tw, th, noise).unwrap();
+    let err = session
+        .add_tile(noise_img)
+        .expect_err("noise must not align");
+    eprintln!("noise error: {err}");
+    assert_eq!(session.tile_count(), 1);
+    assert_eq!(session.placements(), &before_placements[..]);
+
+    // The session is still healthy: a genuinely overlapping tile aligns.
+    let a2 = crop_tile(&board_a, 800.0, 450.0, tw, th, 0.0, 1.0, 1.0);
+    let p1 = session.add_tile(a2).expect("overlapping tile should align");
+    assert_eq!(p1.matched_with, Some(0));
+    assert!((p1.translation_px.0 - 200.0).abs() < 2.0);
+    assert_eq!(session.tile_count(), 2);
+}
+
+#[test]
+fn rejects_excessive_rotation_or_scale() {
+    let board = generate_pcb(1400, 1000, 0x2222);
+    let (tw, th) = (600u32, 450u32);
+    let cx = 700.0;
+    let cy = 500.0;
+
+    // 35 degrees rotation relative to the previous tile.
+    let mut session = StitchSession::new(StitchConfig::default());
+    session
+        .add_tile(crop_tile(&board, cx, cy, tw, th, 0.0, 1.0, 1.0))
+        .unwrap();
+    let rotated = crop_tile(&board, cx + 60.0, cy + 20.0, tw, th, 35.0, 1.0, 1.0);
+    let err = session
+        .add_tile(rotated)
+        .expect_err("35 deg rotation must be rejected");
+    eprintln!("rotation error: {err}");
+    assert_eq!(session.tile_count(), 1);
+    assert!(
+        matches!(
+            err,
+            StitchError::TooMuchRotationOrScale
+                | StitchError::Unreliable { .. }
+                | StitchError::NoOverlap
+                | StitchError::TooFewFeatures(_)
+        ),
+        "unexpected error {err:?}"
+    );
+
+    // 25 % zoom relative to the previous tile.
+    let mut session = StitchSession::new(StitchConfig::default());
+    session
+        .add_tile(crop_tile(&board, cx, cy, tw, th, 0.0, 1.0, 1.0))
+        .unwrap();
+    let zoomed = crop_tile(&board, cx + 40.0, cy + 15.0, tw, th, 0.0, 1.25, 1.0);
+    let err = session
+        .add_tile(zoomed)
+        .expect_err("25% scale change must be rejected");
+    eprintln!("scale error: {err}");
+    assert_eq!(session.tile_count(), 1);
+    assert!(
+        matches!(
+            err,
+            StitchError::TooMuchRotationOrScale
+                | StitchError::Unreliable { .. }
+                | StitchError::NoOverlap
+                | StitchError::TooFewFeatures(_)
+        ),
+        "unexpected error {err:?}"
+    );
+}
+
+#[test]
+fn jumps_back_to_earlier_overlapping_tile() {
+    let board = generate_pcb(BOARD_W, BOARD_H, 0x3333);
+    let mut session = StitchSession::new(StitchConfig::default());
+    // A, B, C in a horizontal row.
+    for cx in [550.0, 1250.0, 1950.0] {
+        session
+            .add_tile(crop_tile(&board, cx, 380.0, TILE_W, TILE_H, 0.0, 1.0, 1.0))
+            .unwrap();
+    }
+    // D is below B and only overlaps B (not the previous tile C).
+    let d = crop_tile(&board, 700.0, 900.0, TILE_W, TILE_H, 0.0, 1.0, 1.0);
+    let pd = session
+        .add_tile(d)
+        .expect("D should align to an earlier tile");
+    eprintln!(
+        "jump-back: matched_with={:?} t=({:.2},{:.2}) overlap={:.2} inliers={}",
+        pd.matched_with, pd.translation_px.0, pd.translation_px.1, pd.overlap_fraction, pd.inliers
+    );
+    assert_eq!(pd.matched_with, Some(1));
+    // In B's coordinates D's origin sits at (700-1250, 900-380) = (-550, 520).
+    assert!(
+        (pd.translation_px.0 + 550.0).abs() < 3.0,
+        "tx {}",
+        pd.translation_px.0
+    );
+    assert!(
+        (pd.translation_px.1 - 520.0).abs() < 3.0,
+        "ty {}",
+        pd.translation_px.1
+    );
+    assert_eq!(session.tile_count(), 4);
+}
+
+#[test]
+fn hard_blend_last_tile_wins_and_origin() {
+    let board = generate_pcb(1400, 800, 0x4444);
+    let (tw, th) = (600u32, 450u32);
+    let t0 = crop_tile(&board, 350.0, 400.0, tw, th, 0.0, 1.0, 1.0);
+    let t1 = crop_tile(&board, 750.0, 400.0, tw, th, 0.0, 1.0, 1.0);
+
+    let cfg = StitchConfig {
+        blend: BlendMode::Hard,
+        exposure_compensation: false,
+        ..Default::default()
+    };
+    let mut session = StitchSession::new(cfg);
+    session.add_tile(t0.clone()).unwrap();
+    let p1 = session.add_tile(t1.clone()).unwrap();
+    assert_eq!(p1.exposure_gain, [1.0, 1.0, 1.0]);
+    assert!(
+        (p1.translation_px.0 - 400.0).abs() < 1.0,
+        "tx {}",
+        p1.translation_px.0
+    );
+    assert!(p1.translation_px.1.abs() < 1.0);
+    assert_eq!(session.canvas_size(), (1000, 450));
+    assert_eq!(session.canvas_origin(), (0, 0));
+
+    let out = session.render().unwrap();
+    assert_eq!((out.width, out.height), (1000, 450));
+    // Left-only region comes from tile 0, right-only from tile 1, middle from tile 1.
+    for (x, y) in [(300u32, 225u32), (50, 10), (950, 440), (650, 225)] {
+        let expected = if x < 600 {
+            t0.pixel(x, y).unwrap()
+        } else {
+            t1.pixel(x - 400, y).unwrap()
+        };
+        assert_eq!(
+            out.pixel(x, y).unwrap(),
+            expected,
+            "hard blend mismatch at ({x},{y})"
+        );
+    }
+    // Overlap region equals the (later) tile 1.
+    for (x, y) in [(450u32, 100u32), (599, 449)] {
+        assert_eq!(out.pixel(x, y).unwrap(), t1.pixel(x - 400, y).unwrap());
+    }
+
+    // Feather blending with identical exposures should reproduce the board
+    // closely in the overlap (both tiles carry the same pixels).
+    let cfg = StitchConfig {
+        blend: BlendMode::Feather,
+        exposure_compensation: false,
+        ..Default::default()
+    };
+    let mut session = StitchSession::new(cfg);
+    session.add_tile(t0.clone()).unwrap();
+    session.add_tile(t1.clone()).unwrap();
+    let out = session.render().unwrap();
+    let mut max_diff = 0i32;
+    for y in (20..430).step_by(13) {
+        for x in (410..590).step_by(11) {
+            let got = out.pixel(x, y).unwrap();
+            let want = t1.pixel(x - 400, y).unwrap();
+            for c in 0..3 {
+                max_diff = max_diff.max((got[c] as i32 - want[c] as i32).abs());
+            }
+        }
+    }
+    eprintln!("feather overlap max channel diff vs raw tile: {max_diff}");
+    assert!(max_diff <= 4, "feather mismatch {max_diff}");
+}
+
+#[test]
+fn remove_last_reset_and_preview() {
+    let board = generate_pcb(1300, 900, 0x5555);
+    let (tw, th) = (600u32, 450u32);
+    let mut session = StitchSession::new(StitchConfig::default());
+    let specs = [(350.0, 300.0), (750.0, 300.0), (750.0, 560.0)];
+    for &(cx, cy) in &specs {
+        session
+            .add_tile(crop_tile(&board, cx, cy, tw, th, 0.0, 1.0, 1.0))
+            .unwrap();
+    }
+    assert_eq!(session.tile_count(), 3);
+    assert_eq!(session.canvas_size(), (1000, 710));
+
+    let preview = session.render_preview(300).unwrap();
+    assert_eq!(preview.width.max(preview.height), 300);
+    let (cw, ch) = session.canvas_size();
+    let aspect = cw as f64 / ch as f64;
+    let p_aspect = preview.width as f64 / preview.height as f64;
+    assert!((aspect - p_aspect).abs() < 0.02);
+
+    // remove_last pops one tile at a time, then reports false.
+    assert!(session.remove_last());
+    assert_eq!(session.tile_count(), 2);
+    assert_eq!(session.placements().len(), 2);
+    assert_eq!(session.tiles().len(), 2);
+    assert!(session.remove_last());
+    assert_eq!(session.tile_count(), 1);
+    assert_eq!(session.canvas_size(), (600, 450));
+    assert!(session.remove_last());
+    assert!(!session.remove_last());
+    assert_eq!(session.tile_count(), 0);
+    assert_eq!(session.canvas_size(), (0, 0));
+    assert!(matches!(session.render(), Err(StitchError::NoTiles)));
+
+    // Refill, reset, and verify the session is reusable.
+    session
+        .add_tile(crop_tile(&board, 350.0, 300.0, tw, th, 0.0, 1.0, 1.0))
+        .unwrap();
+    session.reset();
+    assert_eq!(session.tile_count(), 0);
+    assert!(session.placements().is_empty());
+    let p = session
+        .add_tile(crop_tile(&board, 350.0, 300.0, tw, th, 0.0, 1.0, 1.0))
+        .unwrap();
+    assert_eq!(p.index, 0);
+    assert_eq!(p.method, AlignmentMethod::Identity);
+}
+
+#[test]
+fn canvas_too_large_guard_and_invalid_images() {
+    let board = generate_pcb(1300, 900, 0x6666);
+    let (tw, th) = (600u32, 450u32);
+    let cfg = StitchConfig {
+        max_canvas_px: 300_000,
+        ..Default::default()
+    };
+    let mut session = StitchSession::new(cfg);
+    session
+        .add_tile(crop_tile(&board, 350.0, 300.0, tw, th, 0.0, 1.0, 1.0))
+        .unwrap();
+    assert!(
+        session.render().is_ok(),
+        "single 600x450 tile (270k px) fits under 300k px"
+    );
+    session
+        .add_tile(crop_tile(&board, 750.0, 300.0, tw, th, 0.0, 1.0, 1.0))
+        .unwrap();
+    let (cw, ch) = session.canvas_size();
+    assert!(
+        cw as u64 * ch as u64 > 300_000,
+        "canvas {cw}x{ch} should exceed the 300k limit"
+    );
+    match session.render() {
+        Err(StitchError::CanvasTooLarge { w, h }) => {
+            assert_eq!((w, h), (cw, ch));
+        }
+        other => panic!("expected CanvasTooLarge, got {other:?}"),
+    }
+    assert!(matches!(
+        session.render_preview(512),
+        Err(StitchError::CanvasTooLarge { .. })
+    ));
+
+    // Invalid images.
+    let mut empty = StitchSession::new(StitchConfig::default());
+    let too_small = RgbaImage::new(8, 8, vec![0; 8 * 8 * 4]).unwrap();
+    assert!(matches!(
+        empty.add_tile(too_small),
+        Err(StitchError::InvalidImage(_))
+    ));
+    let zero = RgbaImage {
+        width: 0,
+        height: 0,
+        rgba: Vec::new(),
+    };
+    assert!(matches!(
+        empty.add_tile(zero),
+        Err(StitchError::InvalidImage(_))
+    ));
+    let short = RgbaImage {
+        width: 100,
+        height: 100,
+        rgba: vec![0; 100 * 100 * 4 - 4],
+    };
+    assert!(matches!(
+        empty.add_tile(short),
+        Err(StitchError::InvalidImage(_))
+    ));
+    assert!(matches!(
+        RgbaImage::new(10, 10, vec![0; 3]),
+        Err(StitchError::InvalidImage(_))
+    ));
+    assert_eq!(empty.tile_count(), 0);
+    assert!(matches!(empty.render(), Err(StitchError::NoTiles)));
+}

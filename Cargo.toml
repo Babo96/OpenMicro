@@ -10,6 +10,7 @@ members = [
     "crates/om-measure",
     "crates/om-record",
     "crates/om-session",
+    "crates/om-stitch",
     "apps/desktop",
 ]
 
@@ -59,6 +60,7 @@ om-annotate = { path = "crates/om-annotate" }
 om-measure = { path = "crates/om-measure" }
 om-record = { path = "crates/om-record" }
 om-session = { path = "crates/om-session" }
+om-stitch = { path = "crates/om-stitch" }
 
 [profile.dev]
 opt-level = 1

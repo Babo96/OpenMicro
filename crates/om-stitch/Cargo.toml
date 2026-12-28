@@ -1,0 +1,14 @@
+[package]
+name = "om-stitch"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust PCB tile stitching engine (feature/phase alignment + feather blending)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+rustfft = "6.4"
+
+[dev-dependencies]
+image.workspace = true
