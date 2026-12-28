@@ -35,6 +35,12 @@ pub enum Icon {
     Close,
     Info,
     Warning,
+    Text,
+    Arrow,
+    Pin,
+    Trace,
+    Undo,
+    Redo,
 }
 
 /// Paint `icon` centred in `rect` using a 16×16 design grid.
@@ -262,6 +268,38 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke_w
             poly(&[(8.0, 2.6), (14.2, 13.0), (1.8, 13.0), (8.0, 2.6)]);
             line((8.0, 6.2), (8.0, 9.4));
             dot(8.0, 11.2, 0.85);
+        }
+        Icon::Text => {
+            line((3.4, 3.6), (12.6, 3.6));
+            line((8.0, 3.6), (8.0, 12.4));
+            line((5.8, 12.6), (10.2, 12.6));
+        }
+        Icon::Arrow => {
+            line((3.0, 13.0), (12.2, 3.8));
+            poly(&[(6.8, 3.6), (12.6, 3.4), (12.4, 9.2)]);
+        }
+        Icon::Pin => {
+            circle(8.0, 6.0, 3.2);
+            dot(8.0, 6.0, 1.2);
+            line((8.0, 9.2), (8.0, 14.0));
+            poly(&[(5.2, 14.0), (10.8, 14.0)]);
+        }
+        Icon::Trace => {
+            poly(&[(2.4, 11.4), (6.0, 6.0), (9.6, 9.6), (13.6, 4.0)]);
+            dot(2.4, 11.4, 1.3);
+            dot(13.6, 4.0, 1.3);
+        }
+        Icon::Undo => {
+            poly(&[(5.0, 5.0), (2.2, 7.8), (5.0, 10.6)]);
+            poly(&[(2.2, 7.8), (9.6, 7.8)]);
+            arc(9.6, 10.4, 2.6, -std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2, 8);
+            poly(&[(9.6, 13.0), (6.4, 13.0)]);
+        }
+        Icon::Redo => {
+            poly(&[(11.0, 5.0), (13.8, 7.8), (11.0, 10.6)]);
+            poly(&[(13.8, 7.8), (6.4, 7.8)]);
+            arc(6.4, 10.4, 2.6, std::f32::consts::FRAC_PI_2, 3.0 * std::f32::consts::FRAC_PI_2, 8);
+            poly(&[(6.4, 13.0), (9.6, 13.0)]);
         }
     }
 }

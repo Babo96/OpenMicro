@@ -2,85 +2,141 @@
 //! intended structure with disabled content so later lanes can drop real
 //! implementations in without moving the layout around.
 
-use eframe::egui::{self, pos2, vec2, Align, Align2, FontFamily, FontId, Layout, RichText, Sense, Ui};
+use eframe::egui::{self, vec2, Align, Layout, RichText, Sense, Ui};
 
 use crate::app::OpenMicroApp;
 use crate::icons::{self, Icon};
-use crate::theme::{self, alpha, Palette};
+use crate::theme;
 use crate::widgets;
 
 impl OpenMicroApp {
-    /// Layers rail tab: background + overlay layers (marking/measure counts are live).
+    /// Layers rail tab: background plate, marking layers and measurement count.
     pub fn ui_layers_placeholder(&mut self, ui: &mut Ui) {
         let p = self.palette();
         ui.add_space(4.0);
         theme::section_label(ui, &p, "Layers");
         ui.add_space(2.0);
-        let calipers = self.calipers.len();
-        layer_row(ui, &p, Icon::Camera, "Background", "Camera live · locked", true, p.text_dim);
-        layer_row(ui, &p, Icon::Callout, "Markings", "0 objects · tools in M2", true, p.text_dim);
-        layer_row(
-            ui,
-            &p,
-            Icon::Caliper,
-            "Measurements",
-            &format!("{calipers} caliper{} · px", if calipers == 1 { "" } else { "s" }),
-            true,
-            p.text_dim,
-        );
+        let layers: Vec<(String, usize, [u8; 3], bool, bool)> = self
+            .mark
+            .annotations
+            .layers
+            .iter()
+            .map(|l| (l.name.clone(), l.annotations.len(), l.color, l.visible, l.locked))
+            .collect();
+        theme::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                icons::paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Camera, p.text_dim, 1.4);
+                ui.label(RichText::new("Background").size(12.0).color(p.text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Camera live · locked").size(10.5).color(p.text_faint));
+                });
+            });
+            for (name, count, color, visible, locked) in &layers {
+                ui.horizontal(|ui| {
+                    let (sw, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
+                    ui.painter().rect_filled(sw, egui::CornerRadius::same(3), egui::Color32::from_rgb(color[0], color[1], color[2]));
+                    ui.label(RichText::new(name).size(12.0).color(if *visible { p.text_dim } else { p.text_faint }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{count} mark{} · {}{}",
+                                if *count == 1 { "" } else { "s" },
+                                if *visible { "visible" } else { "hidden" },
+                                if *locked { " · locked" } else { "" }
+                            ))
+                            .size(10.5)
+                            .color(p.text_faint),
+                        );
+                    });
+                });
+            }
+            let n = self.mark.measurements.len();
+            let pinned = self.mark.pinned.len();
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                icons::paint(ui.painter(), egui::Rect::from_center_size(r.center(), vec2(14.0, 14.0)), Icon::Caliper, p.text_dim, 1.4);
+                ui.label(RichText::new("Measurements").size(12.0).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{n} caliper{} · {pinned} pinned",
+                            if n == 1 { "" } else { "s" }
+                        ))
+                        .size(10.5)
+                        .color(p.text_faint),
+                    );
+                });
+            });
+        });
         ui.add_space(10.0);
         ui.label(
-            RichText::new("Layers are ordered top to bottom. Eye/lock toggles, reordering and per-net layers arrive with the annotation milestone.")
+            RichText::new("New layers and eye/lock toggles live in the Layers dock tab. New markings go on the active layer.")
                 .size(11.0)
                 .color(p.text_faint),
         );
     }
 
-    /// Measurements rail tab: quick summary of the calipers on the canvas.
+    /// Measurements rail tab: quick summary of the evaluated measurements.
     pub fn ui_measures_placeholder(&mut self, ui: &mut Ui) {
         let p = self.palette();
         ui.add_space(4.0);
         theme::section_label(ui, &p, "Measurements");
         ui.add_space(2.0);
-        if self.calipers.is_empty() {
+        if self.mark.measurements.is_empty() {
             theme::card(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("No measurements yet").size(12.5).color(p.text_dim));
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Pick Quick Caliper (M) in the floating toolbar, then click two points on the image. Values read in pixels until calibration is set.")
+                    RichText::new("Pick Quick Caliper (M), choose Distance / Width / Diameter, then click two points on the image. Values read in pixels until calibration is set.")
                         .size(11.0)
                         .color(p.text_faint),
                 );
             });
             return;
         }
-        let rows: Vec<(usize, f32)> = self
-            .calipers
+        let rows: Vec<(u64, String, String, f32, bool)> = self
+            .mark
+            .measurements
+            .measurements
             .iter()
-            .enumerate()
-            .map(|(i, c)| (i + 1, c.length_px()))
+            .map(|m| {
+                let ev = self.mark.evaluated(m);
+                let label = m
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| m.kind.type_name().replace('_', " "));
+                (m.id, label, ev.value_display, ev.value_native as f32, self.mark.is_pinned(m.id))
+            })
             .collect();
+        let selected = self.mark.selected_measurement;
+        let mut clicked: Option<u64> = None;
         theme::card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for (n, len) in &rows {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("#{n}")).size(11.5).monospace().color(p.text_faint));
-                    ui.label(RichText::new("Distance").size(12.0).color(p.text_dim));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("{len:.1} px"))
-                                .size(12.0)
-                                .monospace()
-                                .color(p.text),
-                        );
-                    });
+            for (id, label, value, _, pinned) in &rows {
+                let text = format!("#{id}  {label}");
+                let resp = ui.selectable_label(selected == Some(*id), RichText::new(text).size(12.0).color(if selected == Some(*id) { p.text } else { p.text_dim }));
+                if resp.clicked() {
+                    clicked = Some(*id);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(value).size(12.0).monospace().color(p.text));
+                    if *pinned {
+                        ui.label(RichText::new("pinned").size(9.5).color(p.accent));
+                    }
                 });
+                ui.separator();
             }
         });
+        if let Some(id) = clicked {
+            self.mark.select_measurement(id);
+            self.mark.buffer_for = None;
+        }
         ui.add_space(8.0);
         ui.label(
-            RichText::new("Full geometry, tolerance verdicts and calibrated units live in the Measurements dock.")
+            RichText::new("Tolerance verdicts, pin toggles and CSV export live in the Measurements dock.")
                 .size(11.0)
                 .color(p.text_faint),
         );
@@ -169,50 +225,4 @@ impl OpenMicroApp {
                 .color(p.text_faint),
         );
     }
-}
-
-/// One layer row: icon, name, subtitle and an eye glyph.
-fn layer_row(
-    ui: &mut Ui,
-    p: &Palette,
-    icon: Icon,
-    name: &str,
-    subtitle: &str,
-    visible: bool,
-    color: egui::Color32,
-) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
-    let hovered = resp.hovered();
-    if hovered {
-        ui.painter().rect_filled(rect, egui::CornerRadius::same(6), p.hover);
-    }
-    let painter = ui.painter();
-    icons::paint(
-        painter,
-        egui::Rect::from_min_size(pos2(rect.left() + 8.0, rect.top() + 10.0), vec2(18.0, 18.0)),
-        icon,
-        if hovered { p.text } else { p.text_dim },
-        1.5,
-    );
-    painter.text(
-        pos2(rect.left() + 34.0, rect.top() + 9.0),
-        Align2::LEFT_TOP,
-        name,
-        FontId::new(12.5, FontFamily::Proportional),
-        p.text,
-    );
-    painter.text(
-        pos2(rect.left() + 34.0, rect.top() + 25.0),
-        Align2::LEFT_TOP,
-        subtitle,
-        FontId::new(10.5, FontFamily::Proportional),
-        color,
-    );
-    icons::paint(
-        painter,
-        egui::Rect::from_min_size(pos2(rect.right() - 28.0, rect.top() + 12.0), vec2(16.0, 16.0)),
-        Icon::Eye,
-        if visible { p.text_dim } else { alpha(p.text_faint, 110) },
-        1.4,
-    );
 }

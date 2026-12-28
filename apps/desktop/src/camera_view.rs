@@ -4,11 +4,14 @@
 
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, CentralPanel, Color32, CornerRadius, FontFamily, FontId, Frame,
-    Layout, Margin, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Layout, Margin, Painter, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2,
 };
+use om_measure::Calibration;
 
-use crate::app::{OpenMicroApp, Tool, Workspace, MAX_ZOOM, MIN_ZOOM};
+use crate::app::{OpenMicroApp, Workspace, MAX_ZOOM, MIN_ZOOM};
 use crate::icons::{self, Icon};
+use crate::marking::{format_microns_per_px, CaliperKind, CanvasPending, Tool, ViewTransform};
 use crate::session::SessionStatus;
 use crate::theme::{alpha, overlay, Palette};
 use crate::widgets;
@@ -177,12 +180,41 @@ impl OpenMicroApp {
             self.canvas.fit_active = true;
         }
 
-        // ---- Input: pan, zoom, clicks -------------------------------------
+        // ---- Input: tools, pan, zoom, clicks ------------------------------
         let pointer = ctx.input(|i| i.pointer.hover_pos());
         let pointer_in = pointer.filter(|pos| rect.contains(*pos));
-        let dragging = response.dragged_by(egui::PointerButton::Primary)
-            || response.dragged_by(egui::PointerButton::Middle);
-        if dragging {
+
+        // Floating-overlay rectangles are computed up front so canvas clicks
+        // that land on the toolbar / zoom cluster never create geometry.
+        let show_toolbar = self.workspace == Workspace::Live
+            && (!self.is_solder() || self.mark.tool != Tool::Select);
+        let zoom_rect = Rect::from_min_size(
+            pos2(rect.right() - 12.0 - 146.0, rect.top() + 12.0),
+            vec2(146.0, 30.0),
+        );
+        let (bar_rect, hud_rect) =
+            overlay_toolbar_geom(rect, show_toolbar && self.mark.tool == Tool::QuickCaliper);
+        self.mark.overlay_blocks.clear();
+        self.mark.overlay_blocks.push(zoom_rect.expand(3.0));
+        if show_toolbar {
+            self.mark.overlay_blocks.push(bar_rect.expand(3.0));
+            if let Some(h) = hud_rect {
+                self.mark.overlay_blocks.push(h.expand(3.0));
+            }
+        }
+
+        let dims_arr = dims.unwrap_or([1, 1]);
+        let scale = self.point_scale();
+        let tr_pre = ViewTransform::new(rect, self.canvas.pan, dims_arr, scale);
+        let tool_consumed_drag = self.canvas_tool_input(&response, tr_pre, dims_arr, pointer);
+
+        let primary_down = response.dragged_by(PointerButton::Primary);
+        let middle_down = response.dragged_by(PointerButton::Middle);
+        let pan_drag = middle_down
+            || (primary_down
+                && !tool_consumed_drag
+                && (self.mark.tool == Tool::Select || self.mark.calib_picking));
+        if pan_drag {
             let delta = response.drag_delta();
             if delta != Vec2::ZERO && dims.is_some() {
                 self.canvas.pan += delta;
@@ -202,14 +234,8 @@ impl OpenMicroApp {
             }
         }
         let scale = self.point_scale();
-        let img_rect = dims.map(|[w, h]| {
-            Rect::from_center_size(rect.center() + self.canvas.pan, vec2(w as f32 * scale, h as f32 * scale))
-        });
-        if response.clicked() {
-            if let (Some(pos), Some(ir)) = (response.interact_pointer_pos(), img_rect) {
-                self.canvas_clicked(pos, ir, scale);
-            }
-        }
+        let tr = ViewTransform::new(rect, self.canvas.pan, dims_arr, scale);
+        let img_rect = dims.map(|_| tr.img_rect);
 
         // ---- Backplate -----------------------------------------------------
         let painter = ui.painter_at(rect);
@@ -244,41 +270,15 @@ impl OpenMicroApp {
             }
         }
 
-        // ---- Calipers + in-progress measure line --------------------------
-        if let Some(ir) = img_rect {
-            for cal in &self.calipers {
-                let a = ir.min + cal.a.to_vec2() * scale;
-                let b = ir.min + cal.b.to_vec2() * scale;
-                draw_measure(
-                    &painter,
-                    a,
-                    b,
-                    overlay::MEASUREMENT,
-                    !self.frozen,
-                    format!("{:.1} px", cal.length_px()),
-                    false,
-                );
-            }
-            if let (Some(start), Some(ptr)) = (self.pending_point, pointer_in) {
-                let a = ir.min + start.to_vec2() * scale;
-                let img_vec = (ptr - ir.min) / scale;
-                let len = (img_vec - start.to_vec2()).length();
-                draw_measure(
-                    &painter,
-                    a,
-                    ptr,
-                    overlay::MEASUREMENT,
-                    true,
-                    format!("{len:.1} px"),
-                    true,
-                );
-                painter.circle_stroke(a, 5.5, Stroke::new(1.5, overlay::MEASUREMENT));
-                painter.circle_stroke(a, 9.0, Stroke::new(1.0, alpha(overlay::MEASUREMENT, 110)));
-            }
+        // ---- Annotations, calibrated calipers and pending gestures --------
+        if img_rect.is_some() {
+            self.paint_annotations(&painter, tr);
+            self.paint_measurements(&painter, tr);
+            self.paint_pending(&painter, tr, pointer_in);
         }
 
-        // ---- Crosshair while an overlay tool is armed ---------------------
-        if self.tool != Tool::Select {
+        // ---- Crosshair while an overlay tool / calibration pick is armed ---
+        if self.mark.tool != Tool::Select || self.mark.calib_picking {
             if let Some(pos) = pointer_in {
                 let st = Stroke::new(1.0, alpha(overlay::MEASUREMENT, 90));
                 painter.line_segment(
@@ -292,7 +292,7 @@ impl OpenMicroApp {
 
         // ---- Canvas-corner HUD: scale placeholder, frozen, REC ------------
         if image_drawn {
-            paint_scale_placeholder(&painter, rect);
+            paint_scale_placeholder(&painter, rect, self.mark.calibration.as_ref());
         }
 
         if self.frozen && image_drawn {
@@ -397,18 +397,15 @@ impl OpenMicroApp {
 
         // ---- Floating UI: zoom cluster (top-right) ------------------------
         let dp = Palette::dark(); // canvas overlays stay dark in both themes
-        let zoom_rect = Rect::from_min_size(
-            pos2(rect.right() - 12.0 - 146.0, rect.top() + 12.0),
-            vec2(146.0, 30.0),
-        );
         self.ui_zoom_cluster(ui, zoom_rect, &dp);
 
-        // ---- Floating UI: contextual overlay toolbar (bottom-centre) ------
-        let show_toolbar = self.workspace == Workspace::Live
-            && (!self.is_solder() || self.tool != Tool::Select);
+        // ---- Floating UI: marking palette + caliper HUD (bottom-centre) ----
         if show_toolbar {
-            self.ui_overlay_toolbar(ui, &painter, rect, &dp);
+            self.ui_overlay_toolbar(ui, &painter, rect, &dp, bar_rect, hud_rect);
         }
+
+        // ---- Inline label editor for a fresh callout / text ----------------
+        self.ui_text_entry(&ctx, tr, rect);
     }
 
     fn ui_zoom_cluster(&mut self, ui: &mut Ui, area: Rect, dp: &Palette) {
@@ -455,35 +452,50 @@ impl OpenMicroApp {
         );
     }
 
-    fn ui_overlay_toolbar(&mut self, ui: &mut Ui, painter: &Painter, rect: Rect, dp: &Palette) {
+    fn ui_overlay_toolbar(
+        &mut self,
+        ui: &mut Ui,
+        painter: &Painter,
+        rect: Rect,
+        dp: &Palette,
+        bar_rect: Rect,
+        hud_rect: Option<Rect>,
+    ) {
         let button = 32.0;
         let gap = 4.0;
-        let n = Tool::ALL.len() as f32;
-        let bar_w = n * button + (n - 1.0) * gap + 12.0;
-        let bar_h = 36.0;
-        let bar_rect = Rect::from_min_size(
-            pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 14.0 - bar_h),
-            vec2(bar_w, bar_h),
-        );
 
-        // Hint chip above the toolbar whenever a tool is armed.
-        if self.tool != Tool::Select {
-            let text = self.tool.hint();
-            let color = if self.tool.paints_calipers() {
+        // Hint chip above the toolbar (or above the caliper HUD) whenever a
+        // tool or calibration pick is armed.
+        let picking = self.mark.calib_picking;
+        if self.mark.tool != Tool::Select || picking {
+            let text: String = if picking {
+                match self.mark.pending {
+                    CanvasPending::CalibrationFirst { .. } => {
+                        "Calibration: click the second point on the known length · Esc cancels".into()
+                    }
+                    _ => "Calibration: click two points on a known length · Esc cancels".into(),
+                }
+            } else {
+                self.mark.tool.hint().to_string()
+            };
+            let color = if picking {
+                overlay::SUCCESS
+            } else if self.mark.tool.paints_calipers() {
                 overlay::MEASUREMENT
             } else {
                 overlay::WARNING
             };
             let max_w = (rect.width() - 56.0).min(520.0).max(160.0);
             let galley = painter.layout(
-                text.to_owned(),
+                text,
                 FontId::new(11.0, FontFamily::Proportional),
                 color,
                 max_w,
             );
             let size = galley.size() + vec2(24.0, 12.0);
+            let above = hud_rect.map(|h| h.top()).unwrap_or(bar_rect.top()) - 8.0;
             let chip = Rect::from_center_size(
-                pos2(rect.center().x, bar_rect.top() - 10.0 - size.y * 0.5),
+                pos2(rect.center().x, above - size.y * 0.5),
                 size,
             );
             painter.rect_filled(chip, CornerRadius::same(10), alpha(CHIP_BG, 238));
@@ -500,6 +512,52 @@ impl OpenMicroApp {
             );
         }
 
+        // Quick Caliper HUD: kind segmented control + pin toggle.
+        if let Some(h) = hud_rect {
+            ui.scope_builder(
+                UiBuilder::new()
+                    .max_rect(h)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    Frame::new()
+                        .fill(alpha(CHIP_BG, 242))
+                        .stroke(Stroke::new(1.0, alpha(overlay::MEASUREMENT, 120)))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                            ui.label(
+                                RichText::new("Caliper")
+                                    .size(10.5)
+                                    .color(CANVAS_TEXT_DIM),
+                            );
+                            let mut kind = self.mark.caliper_kind;
+                            if widgets::segmented(ui, dp, &mut kind, &CaliperKind::ALL) {
+                                self.mark.caliper_kind = kind;
+                            }
+                            let target = self
+                                .mark
+                                .selected_measurement
+                                .or_else(|| self.mark.measurements.measurements.last().map(|m| m.id));
+                            let pinned = target.map(|id| self.mark.is_pinned(id)).unwrap_or(false);
+                            let tip = if pinned {
+                                "Unpin last measurement (K)"
+                            } else {
+                                "Pin last measurement (K)"
+                            };
+                            if widgets::icon_button(ui, dp, Icon::Pin, tip, pinned, vec2(28.0, 24.0))
+                                .clicked()
+                            {
+                                self.pin_last_measurement();
+                            }
+                            let (chip, ok) = self.mark.calibration_chip();
+                            let c = if ok { overlay::SUCCESS } else { overlay::WARNING };
+                            ui.label(RichText::new(if ok { chip } else { "px".into() }).size(10.0).color(c));
+                        });
+                },
+            );
+        }
+
         ui.scope_builder(
             UiBuilder::new()
                 .max_rect(bar_rect)
@@ -513,7 +571,7 @@ impl OpenMicroApp {
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = vec2(gap, 0.0);
                         for tool in Tool::ALL {
-                            let active = self.tool == tool;
+                            let active = self.mark.tool == tool;
                             let tip = format!(
                                 "{} ({}) — {}",
                                 tool.label(),
@@ -539,6 +597,30 @@ impl OpenMicroApp {
     }
 }
 
+/// Geometry of the bottom-centre marking palette and optional caliper HUD.
+fn overlay_toolbar_geom(rect: Rect, show_hud: bool) -> (Rect, Option<Rect>) {
+    let button = 32.0;
+    let gap = 4.0;
+    let n = Tool::ALL.len() as f32;
+    let bar_w = n * button + (n - 1.0) * gap + 12.0;
+    let bar_h = 36.0;
+    let bar_rect = Rect::from_min_size(
+        pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 14.0 - bar_h),
+        vec2(bar_w, bar_h),
+    );
+    let hud_rect = if show_hud {
+        let w = 296.0;
+        let h = 34.0;
+        Some(Rect::from_center_size(
+            pos2(rect.center().x, bar_rect.top() - 8.0 - h * 0.5),
+            vec2(w, h),
+        ))
+    } else {
+        None
+    };
+    (bar_rect, hud_rect)
+}
+
 // ---------------------------------------------------------------------------
 // Canvas painting helpers
 // ---------------------------------------------------------------------------
@@ -547,8 +629,11 @@ fn tool_icon(tool: Tool) -> Icon {
     match tool {
         Tool::Select => Icon::Cursor,
         Tool::Callout => Icon::Callout,
+        Tool::Text => Icon::Text,
         Tool::Highlight => Icon::Highlight,
-        Tool::Measure => Icon::Measure,
+        Tool::Arrow => Icon::Arrow,
+        Tool::Pin => Icon::Pin,
+        Tool::Trace => Icon::Trace,
         Tool::QuickCaliper => Icon::Caliper,
     }
 }
@@ -600,8 +685,9 @@ fn paint_corner_marks(painter: &Painter, ir: Rect) {
     }
 }
 
-/// Placeholder ruler: explicitly states that the scale is not calibrated yet.
-fn paint_scale_placeholder(painter: &Painter, rect: Rect) {
+/// Scale bar: shows the calibrated µm/px when calibration is set, otherwise
+/// states explicitly that the scale is not calibrated.
+fn paint_scale_placeholder(painter: &Painter, rect: Rect, calibration: Option<&Calibration>) {
     let bar_w = 120.0;
     let x0 = rect.left() + 22.0;
     let y = rect.bottom() - 22.0;
@@ -616,14 +702,28 @@ fn paint_scale_placeholder(painter: &Painter, rect: Rect) {
         Stroke::new(1.0, alpha(Color32::from_white_alpha(255), 24)),
         StrokeKind::Inside,
     );
+    let (label, color) = match calibration.filter(|c| c.is_valid()) {
+        Some(c) => (
+            format!("{} µm/px · calibrated", format_microns_per_px(c.microns_per_px)),
+            overlay::SUCCESS,
+        ),
+        None => ("scale not calibrated".to_string(), CANVAS_TEXT_DIM),
+    };
+    // Keep long labels inside the canvas edge.
+    let max_x = rect.right() - 16.0;
+    let label_x = x0.max((chip.right() - 120.0).min(max_x - 120.0));
+    let _ = label_x;
     painter.text(
         pos2(x0, y - 12.0),
         Align2::LEFT_BOTTOM,
-        "scale not calibrated",
+        label,
         FontId::new(9.5, FontFamily::Proportional),
-        CANVAS_TEXT_DIM,
+        color,
     );
-    let st = Stroke::new(1.2, color_rgb(0x9A, 0xA1, 0xA8));
+    let st = Stroke::new(1.2, match calibration.filter(|c| c.is_valid()) {
+        Some(_) => color,
+        None => color_rgb(0x9A, 0xA1, 0xA8),
+    });
     painter.line_segment([pos2(x0, y), pos2(x0 + bar_w, y)], st);
     for i in 0..=4 {
         let x = x0 + bar_w * i as f32 / 4.0;
@@ -684,60 +784,4 @@ fn paint_badge(
         fg,
     );
     rect
-}
-
-/// Cyan caliper with dark keyline, endpoint dots and a px label chip.
-fn draw_measure(
-    painter: &Painter,
-    a: Pos2,
-    b: Pos2,
-    color: Color32,
-    dashed: bool,
-    label: String,
-    pending: bool,
-) {
-    // Solid dark keyline so the stroke reads on any image.
-    painter.line_segment([a, b], Stroke::new(4.2, alpha(Color32::from_black_alpha(255), 130)));
-    let main = Stroke::new(1.6, color);
-    if dashed {
-        widgets::dashed_line(painter, a, b, 7.0, 5.0, main);
-    } else {
-        painter.line_segment([a, b], main);
-    }
-    for pt in [a, b] {
-        painter.circle_filled(pt, 5.0, alpha(Color32::from_black_alpha(255), 150));
-        painter.circle_filled(pt, 3.3, color);
-        if pending {
-            painter.circle_stroke(pt, 6.0, Stroke::new(1.0, alpha(color, 140)));
-        }
-    }
-
-    // Label chip, offset perpendicular to the line and preferring "above".
-    let mid = a + (b - a) * 0.5;
-    let dir = (b - a).normalized();
-    if !dir.x.is_finite() || !dir.y.is_finite() {
-        return;
-    }
-    let mut perp = vec2(-dir.y, dir.x);
-    if perp.y > 0.0 {
-        perp = -perp;
-    }
-    let clip = painter.clip_rect();
-    let font = FontId::new(10.5, FontFamily::Monospace);
-    let galley = painter.layout_no_wrap(label, font, color);
-    let pad = vec2(5.0, 2.5);
-    let mut center = mid + perp * 16.0;
-    center.x = center
-        .x
-        .clamp(clip.left() + 44.0, (clip.right() - 44.0).max(clip.left() + 44.0));
-    center.y = center.y.clamp(clip.top() + 16.0, clip.bottom() - 16.0);
-    let chip = Rect::from_center_size(center, galley.size() + pad * 2.0);
-    painter.rect_filled(chip, CornerRadius::same(4), alpha(CHIP_BG, 238));
-    painter.rect_stroke(
-        chip,
-        CornerRadius::same(4),
-        Stroke::new(1.0, alpha(color, if pending { 120 } else { 160 })),
-        StrokeKind::Inside,
-    );
-    painter.galley(pos2(chip.left() + pad.x, chip.top() + pad.y), galley, color);
 }

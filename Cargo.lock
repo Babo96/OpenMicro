@@ -2569,10 +2569,12 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "image",
+ "om-annotate",
  "om-camera",
  "om-core",
  "om-ctrl",
  "om-image",
+ "om-measure",
  "tracing",
  "tracing-subscriber",
 ]

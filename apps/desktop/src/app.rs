@@ -7,6 +7,7 @@ use om_core::controls::{ids, ControlValue};
 use om_core::frame::PixelFormat;
 
 use crate::dock::DockTab;
+use crate::marking::{export_csv, format_microns_per_px, CaliperKind, MarkingState, Tool};
 use crate::session::{format_fps, CameraSession, SessionStatus};
 use crate::theme::{self, Palette};
 use crate::widgets::{Histogram, Toast, ToastKind};
@@ -115,76 +116,6 @@ impl RailTab {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tool {
-    Select,
-    Callout,
-    Highlight,
-    Measure,
-    QuickCaliper,
-}
-
-impl Tool {
-    pub const ALL: [Tool; 5] = [
-        Tool::Select,
-        Tool::Callout,
-        Tool::Highlight,
-        Tool::Measure,
-        Tool::QuickCaliper,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Tool::Select => "Select",
-            Tool::Callout => "Callout",
-            Tool::Highlight => "Highlight",
-            Tool::Measure => "Measure",
-            Tool::QuickCaliper => "Quick Caliper",
-        }
-    }
-
-    pub fn shortcut(self) -> &'static str {
-        match self {
-            Tool::Select => "V",
-            Tool::Callout => "N",
-            Tool::Highlight => "B",
-            Tool::Measure => "M",
-            Tool::QuickCaliper => "M",
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            Tool::Select => "Drag to pan, scroll to zoom",
-            Tool::Callout => "Callout placement arrives with the marking tools (M2)",
-            Tool::Highlight => "Highlight boxes arrive with the marking tools (M2)",
-            Tool::Measure => {
-                "Measure: click two points on the image · Esc cancels · values in px (uncalibrated)"
-            }
-            Tool::QuickCaliper => {
-                "Quick Caliper: click two points on the image · Esc cancels · values in px (uncalibrated)"
-            }
-        }
-    }
-
-    pub fn paints_calipers(self) -> bool {
-        matches!(self, Tool::Measure | Tool::QuickCaliper)
-    }
-}
-
-/// A two-point caliper stored in image pixel coordinates.
-#[derive(Clone, Copy, Debug)]
-pub struct Caliper {
-    pub a: Pos2,
-    pub b: Pos2,
-}
-
-impl Caliper {
-    pub fn length_px(&self) -> f32 {
-        (self.b - self.a).length()
-    }
-}
-
 /// Canvas view transform. `zoom` is image pixels → physical screen pixels
 /// (1.0 = 100%, one image pixel per physical display pixel); `pan` is the offset
 /// of the image centre from the canvas centre in logical points.
@@ -225,7 +156,6 @@ pub struct OpenMicroApp {
     pub preset_touched: bool,
     pub rail_tab: RailTab,
     pub dock_tab: DockTab,
-    pub tool: Tool,
     pub show_left: bool,
     pub show_inspector: bool,
     pub show_dock: bool,
@@ -240,10 +170,9 @@ pub struct OpenMicroApp {
     pub rec_started: f64,
     pub last_snap: Option<PathBuf>,
 
-    // Canvas + annotations
+    // Canvas + annotations / calibrated measurements
     pub canvas: CanvasState,
-    pub calipers: Vec<Caliper>,
-    pub pending_point: Option<Pos2>,
+    pub mark: MarkingState,
 
     // Inspector selection (control id)
     pub selected_control: Option<String>,
@@ -279,7 +208,6 @@ impl OpenMicroApp {
             preset_touched: false,
             rail_tab: RailTab::Capture,
             dock_tab: DockTab::Measurements,
-            tool: Tool::Select,
             show_left: true,
             show_inspector: true,
             show_dock: true,
@@ -290,8 +218,7 @@ impl OpenMicroApp {
             rec_started: 0.0,
             last_snap: None,
             canvas: CanvasState::default(),
-            calipers: Vec::new(),
-            pending_point: None,
+            mark: MarkingState::new(),
             selected_control: None,
             toasts: Vec::new(),
             histogram: None,
@@ -415,7 +342,7 @@ impl OpenMicroApp {
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
         if ctx.egui_wants_keyboard_input() {
-            // The user is typing in a numeric field; let the widget have the keys.
+            // The user is typing in a text field / inline label; let it have the keys.
             return;
         }
         let keys = [
@@ -432,8 +359,16 @@ impl OpenMicroApp {
             Key::M,
             Key::V,
             Key::N,
+            Key::T,
             Key::B,
+            Key::A,
+            Key::P,
+            Key::G,
+            Key::C,
+            Key::K,
             Key::Z,
+            Key::Delete,
+            Key::Backspace,
         ];
         // Consume our keys so focused buttons don't also react to Space/Tab.
         let pressed: Vec<Key> = ctx.input_mut(|i| {
@@ -457,17 +392,37 @@ impl OpenMicroApp {
                 Key::M => self.set_tool(Tool::QuickCaliper),
                 Key::V => self.cancel_tool(),
                 Key::N => self.set_tool(Tool::Callout),
+                Key::T => self.set_tool(Tool::Text),
                 Key::B => self.set_tool(Tool::Highlight),
+                Key::A => self.set_tool(Tool::Arrow),
+                Key::P => self.set_tool(Tool::Pin),
+                Key::G => self.set_tool(Tool::Trace),
+                Key::C => self.toggle_calibration_window(),
+                Key::K => self.pin_last_measurement(),
+                Key::Delete | Key::Backspace => self.delete_selected_marking(),
                 _ => {}
             }
+        }
+
+        // Undo / redo: Cmd+Z, Cmd+Shift+Z, Ctrl+Y (and Ctrl+Z/Y where Ctrl is the modifier).
+        let (undo, redo) = ctx.input_mut(|i| {
+            let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                | i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
+                | i.consume_key(Modifiers::COMMAND, Key::Y)
+                | i.consume_key(Modifiers::CTRL, Key::Y);
+            let undo = i.consume_key(Modifiers::COMMAND, Key::Z)
+                | i.consume_key(Modifiers::CTRL, Key::Z);
+            (undo, redo)
+        });
+        if redo {
+            self.redo_marking();
+        } else if undo {
+            self.undo_marking();
         }
     }
 
     fn escape(&mut self) {
-        if self.tool != Tool::Select || self.pending_point.is_some() {
-            self.tool = Tool::Select;
-            self.pending_point = None;
-        } else if self.focus_mode {
+        if !self.mark.escape() && self.focus_mode {
             self.focus_mode = false;
         }
     }
@@ -605,40 +560,42 @@ impl OpenMicroApp {
             if self.is_solder() {
                 self.apply_preset(Preset::InspectPcb);
             }
-            self.tool = Tool::Select;
-            self.pending_point = None;
+            self.mark.escape();
         }
         self.workspace = ws;
     }
 
-    /// Preset selection: starting configuration, not a mode. Solder hides the
-    /// side panels and dock; the other presets put the right dock tab forward.
+    /// Preset selection: starting configuration, not a mode. State (annotations,
+    /// measurements, calibration, layers) is preserved; only the tool, caliper
+    /// kind, display unit and dock emphasis follow the preset.
     pub fn apply_preset(&mut self, preset: Preset) {
         self.preset = preset;
         self.preset_touched = false;
-        if preset == Preset::Solder {
-            self.workspace = Workspace::Live;
-            self.tool = Tool::Select;
-            self.pending_point = None;
-        } else if self.workspace == Workspace::Live {
-            match preset {
-                Preset::InspectPcb => {
-                    self.rail_tab = RailTab::Capture;
-                    self.dock_tab = DockTab::Measurements;
-                }
-                Preset::ReadIc => {
-                    self.rail_tab = RailTab::Capture;
-                    self.dock_tab = DockTab::Markings;
-                }
-                Preset::PhotographBoard => {
-                    self.rail_tab = RailTab::Capture;
-                    self.dock_tab = DockTab::Histogram;
-                }
-                Preset::ReverseEngineer => {
-                    self.rail_tab = RailTab::Capture;
-                    self.dock_tab = DockTab::Layers;
-                }
-                Preset::Solder => {}
+        self.mark.escape();
+        match preset {
+            Preset::Solder => {
+                self.workspace = Workspace::Live;
+            }
+            Preset::InspectPcb => {
+                self.rail_tab = RailTab::Capture;
+                self.dock_tab = DockTab::Measurements;
+                self.mark.set_display_unit(om_measure::LengthUnit::Millimeters);
+                self.mark.caliper_kind = CaliperKind::Width;
+            }
+            Preset::ReadIc => {
+                self.rail_tab = RailTab::Capture;
+                self.dock_tab = DockTab::Markings;
+                self.mark.set_tool(Tool::Callout);
+            }
+            Preset::PhotographBoard => {
+                self.rail_tab = RailTab::Capture;
+                self.dock_tab = DockTab::Histogram;
+                self.mark.set_tool(Tool::Select);
+            }
+            Preset::ReverseEngineer => {
+                self.rail_tab = RailTab::Capture;
+                self.dock_tab = DockTab::Layers;
+                self.mark.caliper_kind = CaliperKind::Distance;
             }
         }
         self.apply_preset_defaults(preset);
@@ -694,8 +651,7 @@ impl OpenMicroApp {
             Preset::ReverseEngineer => DockTab::Layers,
             _ => DockTab::Measurements,
         };
-        self.tool = Tool::Select;
-        self.pending_point = None;
+        self.mark.escape();
         self.canvas.fit_requested = true;
         self.canvas.pan = Vec2::ZERO;
         self.toast(ToastKind::Info, "Layout reset", None);
@@ -706,34 +662,115 @@ impl OpenMicroApp {
     // -----------------------------------------------------------------------
 
     pub fn set_tool(&mut self, tool: Tool) {
-        if self.tool != tool {
-            self.tool = tool;
-            self.pending_point = None;
-        }
+        self.mark.set_tool(tool);
     }
 
     pub fn cancel_tool(&mut self) {
-        self.tool = Tool::Select;
-        self.pending_point = None;
+        self.mark.escape();
     }
 
-    /// Plain click on the canvas at `pos` (screen points) while `img_rect` is the
-    /// on-screen rectangle of the image and `scale` is points per image pixel.
-    pub fn canvas_clicked(&mut self, pos: Pos2, img_rect: Rect, scale: f32) {
-        if !self.tool.paints_calipers() || scale <= 0.0 || !img_rect.contains(pos) {
-            return;
-        }
-        let pt = ((pos - img_rect.min) / scale).to_pos2();
-        // Guard against sub-pixel drift from the division above.
-        let pt = Pos2::new(pt.x.max(0.0), pt.y.max(0.0));
-        match self.pending_point.take() {
-            None => self.pending_point = Some(pt),
-            Some(a) => {
-                if (pt - a).length() >= 1.0 {
-                    self.calipers.push(Caliper { a, b: pt });
-                }
+    // -----------------------------------------------------------------------
+    // Marking / measurement actions
+    // -----------------------------------------------------------------------
+
+    pub fn toggle_calibration_window(&mut self) {
+        self.mark.calib_window = !self.mark.calib_window;
+        if !self.mark.calib_window && self.mark.calib_picking {
+            self.mark.calib_picking = false;
+            if matches!(self.mark.pending, crate::marking::CanvasPending::CalibrationFirst { .. }) {
+                self.mark.pending = crate::marking::CanvasPending::None;
             }
         }
+    }
+
+    pub fn undo_marking(&mut self) {
+        if self.mark.undo() {
+            self.toast(ToastKind::Info, "Undo", None);
+        }
+    }
+
+    pub fn redo_marking(&mut self) {
+        if self.mark.redo() {
+            self.toast(ToastKind::Info, "Redo", None);
+        }
+    }
+
+    pub fn delete_selected_marking(&mut self) {
+        if self.mark.selected_annotation.is_some() {
+            if self.mark.delete_selected() {
+                self.toast(ToastKind::Info, "Marking deleted", Some("⌘Z restores it.".into()));
+            }
+        } else if self.mark.selected_measurement.is_some() && self.mark.delete_selected() {
+            self.toast(ToastKind::Info, "Measurement deleted", None);
+        }
+    }
+
+    pub fn pin_last_measurement(&mut self) {
+        match self.mark.pin_last() {
+            Some((id, pinned)) => self.toast(
+                ToastKind::Info,
+                if pinned {
+                    format!("Pinned measurement #{id}")
+                } else {
+                    format!("Unpinned measurement #{id}")
+                },
+                None,
+            ),
+            None => self.toast(
+                ToastKind::Info,
+                "Nothing to pin yet",
+                Some("Take a caliper measurement first (M).".into()),
+            ),
+        }
+    }
+
+    pub fn clear_measurements(&mut self) {
+        let n = self.mark.clear_measurements();
+        if n > 0 {
+            self.toast(
+                ToastKind::Info,
+                format!("Cleared {n} measurement{}", if n == 1 { "" } else { "s" }),
+                None,
+            );
+        }
+    }
+
+    pub fn export_measurements_csv(&mut self) {
+        let csv = self.mark.measurements.export_csv();
+        match export_csv("measurements", &csv) {
+            Ok(path) => self.toast(
+                ToastKind::Success,
+                format!("Exported {} measurement(s)", self.mark.measurements.len()),
+                Some(path.display().to_string()),
+            ),
+            Err(e) => self.toast(ToastKind::Error, "CSV export failed", Some(e)),
+        }
+    }
+
+    pub fn export_markings_csv(&mut self) {
+        let csv = self.mark.annotations.marking_log_csv();
+        let n = self.mark.annotations.annotation_count();
+        match export_csv("markings", &csv) {
+            Ok(path) => self.toast(
+                ToastKind::Success,
+                format!("Exported {n} marking{}", if n == 1 { "" } else { "s" }),
+                Some(path.display().to_string()),
+            ),
+            Err(e) => self.toast(ToastKind::Error, "CSV export failed", Some(e)),
+        }
+    }
+
+    /// Toast helper used by the calibration flow.
+    pub fn calibration_applied(&mut self, cal: &om_measure::Calibration) {
+        self.toast(
+            ToastKind::Success,
+            format!("Calibrated: {} µm/px", format_microns_per_px(cal.microns_per_px)),
+            Some(format!(
+                "Known length {} {} — existing measurements re-evaluated.",
+                self.mark.calib_known.trim(),
+                self.mark.calib_unit.symbol()
+            )),
+        );
     }
 
     /// Zoom around `anchor` (or the canvas centre) keeping the image point under
@@ -835,6 +872,7 @@ impl OpenMicroApp {
 pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     if app.focus_mode {
         app.focus_only_ui(ui);
+        app.ui_calibration_window(_ctx);
         return;
     }
     app.ui_title_bar(ui);
@@ -858,6 +896,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     }
 
     app.ui_central(ui);
+    app.ui_calibration_window(_ctx);
 }
 
 impl eframe::App for OpenMicroApp {
