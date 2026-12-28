@@ -1,0 +1,26 @@
+[package]
+name = "om-encode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Hardware-accelerated video recording (MP4) with a portable openh264 software fallback"
+
+[dependencies]
+om-core.workspace = true
+bytes.workspace = true
+openh264.workspace = true
+mp4.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true, features = ["exception"] }
+objc2-foundation.workspace = true
+objc2-av-foundation = { workspace = true, features = ["objc2-core-media"] }
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+objc2-core-foundation = "0.3"
+block2.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
