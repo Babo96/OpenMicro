@@ -2,14 +2,19 @@
 
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Button, ComboBox, CornerRadius, DragValue, FontFamily, FontId,
-    Frame, Label, Layout, Margin, Panel, RichText, ScrollArea, Sense, Slider, Stroke, Ui, Vec2,
+    Frame, Label, Layout, Margin, Panel, RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, Ui,
+    Vec2,
 };
+use om_annotate::AnnotationKind;
 use om_core::controls::{Control, ControlKind, ControlSource, ControlValue};
+use om_measure::Verdict;
 
-use crate::app::{OpenMicroApp, RailTab, Tool, Workspace};
+use crate::app::{OpenMicroApp, RailTab, Workspace};
+use crate::dock::{annotation_type_label, measurement_type_label};
 use crate::icons::{self, Icon};
+use crate::marking::{ink_color, CaliperKind, TolMode, Tool};
 use crate::session::{format_fps, SessionStatus};
-use crate::theme::{self, overlay, Palette};
+use crate::theme::{self, alpha, overlay, Palette};
 use crate::widgets::{self, ToastKind};
 
 impl OpenMicroApp {
@@ -644,6 +649,297 @@ impl OpenMicroApp {
             });
     }
 
+    // -----------------------------------------------------------------------
+    // Marking / measurement inspector editors
+    // -----------------------------------------------------------------------
+
+    fn ui_measurement_editor(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(id) = self.mark.selected_measurement else {
+            return;
+        };
+        let Some(m) = self.mark.measurements.get(id).cloned() else {
+            self.mark.selected_measurement = None;
+            return;
+        };
+        let is_angle = m.kind.is_angle();
+        let unit_label = if is_angle {
+            "°"
+        } else {
+            self.mark.display_unit.symbol()
+        };
+        let mut delete = false;
+
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("#{id} · {}", measurement_type_label(&m)))
+                        .size(13.0)
+                        .strong()
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let pinned = self.mark.is_pinned(id);
+                    let tip = if pinned {
+                        "Unpin (K)"
+                    } else {
+                        "Pin — keep visible (K)"
+                    };
+                    if widgets::icon_button(ui, p, Icon::Pin, tip, pinned, vec2(26.0, 22.0))
+                        .clicked()
+                    {
+                        self.mark.toggle_pin(id);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            let ev = self.mark.evaluated(&m);
+            kv_row(ui, p, "Value", &ev.value_display);
+            kv_row(
+                ui,
+                p,
+                "Raw",
+                &format!(
+                    "{:.3} {}",
+                    ev.value_native,
+                    if ev.unit.is_empty() { "—" } else { ev.unit.as_str() }
+                ),
+            );
+
+            ui.add_space(6.0);
+            ui.label(RichText::new("Label").size(10.5).color(p.text_faint));
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.mark.label_buffer)
+                    .id(egui::Id::unique("om_insp_label"))
+                    .desired_width(f32::INFINITY)
+                    .hint_text("e.g. trace width, pin pitch"),
+            );
+            if resp.changed() {
+                let label = self.mark.label_buffer.trim().to_string();
+                if let Some(target) = self.mark.measurements.get_mut(id) {
+                    target.label = if label.is_empty() { None } else { Some(label) };
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("Tolerance ({unit_label})"))
+                    .size(10.5)
+                    .color(p.text_faint),
+            );
+            let mut mode = self.mark.tol_mode;
+            ComboBox::from_id_salt("om_insp_tol_mode")
+                .width(ui.available_width())
+                .selected_text(mode.label())
+                .show_ui(ui, |ui| {
+                    for (m, l) in TolMode::ALL {
+                        ui.selectable_value(&mut mode, m, l);
+                    }
+                });
+            if mode != self.mark.tol_mode {
+                self.mark.tol_mode = mode;
+            }
+            match self.mark.tol_mode {
+                TolMode::None => {}
+                TolMode::PlusMinus => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Nominal").size(11.0).color(p.text_dim));
+                        ui.add(
+                            TextEdit::singleline(&mut self.mark.tol_nominal)
+                                .id(egui::Id::unique("om_insp_tol_nominal"))
+                                .desired_width(64.0),
+                        );
+                        ui.label(RichText::new("±").size(11.5).color(p.text_dim));
+                        ui.add(
+                            TextEdit::singleline(&mut self.mark.tol_tol)
+                                .id(egui::Id::unique("om_insp_tol_tol"))
+                                .desired_width(54.0),
+                        );
+                        ui.label(RichText::new(unit_label).size(11.0).color(p.text_faint));
+                    });
+                }
+                TolMode::Min | TolMode::Max => {
+                    let symbol = if self.mark.tol_mode == TolMode::Min { "≥" } else { "≤" };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(symbol).size(11.5).color(p.text_dim));
+                        ui.add(
+                            TextEdit::singleline(&mut self.mark.tol_limit)
+                                .id(egui::Id::unique("om_insp_tol_limit"))
+                                .desired_width(80.0),
+                        );
+                        ui.label(RichText::new(unit_label).size(11.0).color(p.text_faint));
+                    });
+                }
+            }
+
+            // Apply the typed tolerance when it parses and preview its verdict.
+            let preview = match self.mark.preview_tolerance(&m) {
+                Ok(t) => {
+                    let tol = if t.is_none() { None } else { Some(t) };
+                    if let Some(target) = self.mark.measurements.get_mut(id) {
+                        target.tolerance = tol;
+                    }
+                    let mut probe = m.clone();
+                    probe.tolerance = tol;
+                    Some(self.mark.evaluated(&probe))
+                }
+                Err(e) => {
+                    // Invalid / incomplete input: no tolerance is in force
+                    // until the fields parse.
+                    if let Some(target) = self.mark.measurements.get_mut(id) {
+                        target.tolerance = None;
+                    }
+                    ui.label(RichText::new(e).size(10.5).color(p.warning));
+                    None
+                }
+            };
+            if let Some(pv) = &preview {
+                let (vtext, vcol) = match pv.verdict {
+                    Verdict::Pass => ("PASS", p.success),
+                    Verdict::Fail => ("FAIL", p.danger),
+                    Verdict::Unset => ("No verdict", p.text_faint),
+                };
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Verdict").size(11.5).color(p.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        theme::chip(ui, vtext, vcol, alpha(vcol, 28));
+                    });
+                });
+                if !is_angle && !pv.calibrated && self.mark.tol_mode != TolMode::None {
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("A length tolerance needs a calibration to produce a verdict (limits are stored in µm).")
+                            .size(10.5)
+                            .color(p.warning),
+                    );
+                }
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let btn = Button::new(RichText::new("Delete measurement").size(11.5).color(p.danger))
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, alpha(p.danger, 120)))
+                    .corner_radius(5);
+                if ui.add(btn).clicked() {
+                    delete = true;
+                }
+                ui.label(RichText::new("or Delete key").size(10.0).color(p.text_faint));
+            });
+        });
+
+        if delete && self.mark.delete_selected() {
+            self.toast(ToastKind::Info, "Measurement deleted", None);
+        }
+    }
+
+    fn ui_annotation_editor(&mut self, ui: &mut Ui, p: &Palette) {
+        let Some(id) = self.mark.selected_annotation else {
+            return;
+        };
+        let Some(ann) = self.mark.annotations.annotation(id).cloned() else {
+            self.mark.selected_annotation = None;
+            return;
+        };
+        let layer_name = self
+            .mark
+            .annotations
+            .layer(ann.layer_id)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| "—".to_string());
+        let ink = ink_color(&ann);
+        let is_callout = matches!(ann.kind, AnnotationKind::Callout { .. });
+        let mut delete = false;
+
+        theme::card(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let (sw, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                ui.painter().rect_filled(sw, CornerRadius::same(3), ink);
+                ui.painter().rect_stroke(
+                    sw,
+                    CornerRadius::same(3),
+                    Stroke::new(1.0, p.line),
+                    egui::StrokeKind::Inside,
+                );
+                ui.label(
+                    RichText::new(format!("#{id} · {}", annotation_type_label(ann.type_name())))
+                        .size(13.0)
+                        .strong()
+                        .color(p.text),
+                );
+            });
+            ui.add_space(4.0);
+            kv_row(ui, p, "Layer", &layer_name);
+            if let Some(b) = ann.badge {
+                kv_row(ui, p, "Badge", &format!("#{b}"));
+            }
+
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if is_callout { "Label" } else { "Text / note" })
+                    .size(10.5)
+                    .color(p.text_faint),
+            );
+            let resp = ui.add(
+                TextEdit::singleline(&mut self.mark.label_buffer)
+                    .id(egui::Id::unique("om_insp_ann_text"))
+                    .desired_width(f32::INFINITY)
+                    .hint_text(if is_callout { "callout label (badge only when empty)" } else { "text" }),
+            );
+            if resp.changed() {
+                let text = self.mark.label_buffer.trim().to_string();
+                self.mark.annotations.update_annotation_text(id, text);
+            }
+
+            if is_callout {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Badge #").size(11.0).color(p.text_dim));
+                    let resp = ui.add(
+                        TextEdit::singleline(&mut self.mark.badge_buffer)
+                            .id(egui::Id::unique("om_insp_ann_badge"))
+                            .desired_width(52.0)
+                            .hint_text("none"),
+                    );
+                    if resp.changed() {
+                        let raw = self.mark.badge_buffer.trim().to_string();
+                        let parsed: Option<Option<u32>> = if raw.is_empty() {
+                            Some(None)
+                        } else {
+                            raw.parse::<u32>().ok().filter(|b| *b >= 1).map(Some)
+                        };
+                        if let Some(badge) = parsed {
+                            self.mark.annotations.update_annotation_badge(id, badge);
+                        }
+                    }
+                    ui.label(RichText::new("blank = unnumbered").size(10.0).color(p.text_faint));
+                });
+            }
+
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let btn = Button::new(RichText::new("Delete marking").size(11.5).color(p.danger))
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, alpha(p.danger, 120)))
+                    .corner_radius(5);
+                if ui.add(btn).clicked() {
+                    delete = true;
+                }
+                ui.label(RichText::new("or Delete key · ⌘Z restores").size(10.0).color(p.text_faint));
+            });
+        });
+
+        if delete && self.mark.delete_selected() {
+            self.toast(
+                ToastKind::Info,
+                "Marking deleted",
+                Some("⌘Z restores it.".into()),
+            );
+        }
+    }
+
     fn ui_inspector_content(&mut self, ui: &mut Ui) {
         let p = self.palette();
 
@@ -688,6 +984,22 @@ impl OpenMicroApp {
             kv_row(ui, &p, "State", &self.session.status.label());
             kv_row(ui, &p, "Uptime", &format!("{:.0}s", self.session.uptime().as_secs_f32()));
         });
+
+        // ---- Selected marking / measurement --------------------------------
+        self.mark.validate_selection();
+        if self.mark.selected_measurement.is_some() || self.mark.selected_annotation.is_some() {
+            self.mark.ensure_buffers();
+            ui.add_space(12.0);
+            if self.mark.selected_measurement.is_some() {
+                theme::section_label(ui, &p, "Selected measurement");
+                ui.add_space(2.0);
+                self.ui_measurement_editor(ui, &p);
+            } else {
+                theme::section_label(ui, &p, "Selected marking");
+                ui.add_space(2.0);
+                self.ui_annotation_editor(ui, &p);
+            }
+        }
 
         // ---- Selected control / nothing selected ---------------------------
         ui.add_space(12.0);
@@ -770,38 +1082,53 @@ impl OpenMicroApp {
                 icons::paint(
                     ui.painter(),
                     egui::Rect::from_center_size(r.center(), Vec2::splat(16.0)),
-                    tool_icon(self.tool),
-                    if self.tool == Tool::Select { p.text_dim } else { p.measurement },
+                    tool_icon(self.mark.tool),
+                    if self.mark.tool == Tool::Select { p.text_dim } else { p.measurement },
                     1.5,
                 );
                 ui.label(
-                    RichText::new(self.tool.label())
+                    RichText::new(self.mark.tool.label())
                         .size(12.5)
                         .strong()
                         .color(p.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    theme::keycap(ui, &p, self.tool.shortcut());
+                    theme::keycap(ui, &p, self.mark.tool.shortcut());
                 });
             });
             ui.add_space(2.0);
-            ui.label(RichText::new(self.tool.hint()).size(11.0).color(p.text_faint));
-            if !self.calipers.is_empty() {
+            ui.label(RichText::new(self.mark.tool.hint()).size(11.0).color(p.text_faint));
+            ui.add_space(4.0);
+            kv_row(
+                ui,
+                &p,
+                "Markings",
+                &format!(
+                    "{} · {} layer{}",
+                    self.mark.annotations.annotation_count(),
+                    self.mark.annotations.layers.len(),
+                    if self.mark.annotations.layers.len() == 1 { "" } else { "s" }
+                ),
+            );
+            kv_row(
+                ui,
+                &p,
+                "Measurements",
+                &format!(
+                    "{} · {} pinned",
+                    self.mark.measurements.len(),
+                    self.mark.pinned.len()
+                ),
+            );
+            if self.mark.tool == Tool::QuickCaliper {
                 ui.add_space(4.0);
-                kv_row(
-                    ui,
-                    &p,
-                    "Calipers on canvas",
-                    &format!("{}", self.calipers.len()),
-                );
-            }
-            if !self.tool.paints_calipers() && self.tool != Tool::Select {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("Geometry for this tool is a placeholder until the marking milestone (M2).")
-                        .size(11.0)
-                        .color(p.text_faint),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Kind").size(11.0).color(p.text_faint));
+                    let mut kind = self.mark.caliper_kind;
+                    if widgets::segmented(ui, &p, &mut kind, &CaliperKind::ALL) {
+                        self.mark.caliper_kind = kind;
+                    }
+                });
             }
         });
 
@@ -811,22 +1138,51 @@ impl OpenMicroApp {
         ui.add_space(2.0);
         theme::card(&p).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let (chip, calibrated) = self.mark.calibration_chip();
+            let cal_fg = if calibrated { p.success } else { p.warning };
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.2, p.warning);
-                ui.label(
-                    RichText::new("Uncalibrated · px")
-                        .size(12.5)
-                        .strong()
-                        .color(p.text),
-                );
+                ui.painter().circle_filled(r.center(), 3.2, cal_fg);
+                ui.label(RichText::new(&chip).size(12.5).strong().color(p.text));
             });
             ui.add_space(2.0);
             ui.label(
-                RichText::new("Measurements read in pixels. Set a stage micrometer or a known pin pitch (2.54 mm) to switch to µm — calibration wizards are coming.")
-                    .size(11.0)
-                    .color(p.text_faint),
+                RichText::new(if calibrated {
+                    "Measurements and tolerances are evaluated against this scale. Changing zoom or objective? Re-check calibration."
+                } else {
+                    "Measurements read in pixels. Pick two points on a known length (pin pitch 2.54 / 1.27 / 0.5 mm or a stage micrometer) to switch to µm."
+                })
+                .size(11.0)
+                .color(p.text_faint),
             );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let btn = Button::new(RichText::new("Calibration…").size(11.5).color(p.text))
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(5);
+                if ui.add(btn).clicked() {
+                    self.mark.calib_window = true;
+                }
+                theme::keycap(ui, &p, "C");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let current = self.mark.display_unit;
+                    let mut unit = current;
+                    ComboBox::from_id_salt("om_insp_unit")
+                        .width(58.0)
+                        .selected_text(current.symbol())
+                        .show_ui(ui, |ui| {
+                            for u in om_measure::LengthUnit::ALL {
+                                ui.selectable_value(&mut unit, u, u.symbol());
+                            }
+                        });
+                    if unit != current {
+                        self.mark.set_display_unit(unit);
+                        self.mark.buffer_for = None;
+                    }
+                    ui.label(RichText::new("Unit").size(11.0).color(p.text_faint));
+                });
+            });
         });
 
         // ---- Shortcuts -----------------------------------------------------
@@ -843,9 +1199,13 @@ impl OpenMicroApp {
                 ("+ / −", "Zoom in / out"),
                 ("Z", "Cycle zoom presets"),
                 ("M / V", "Quick caliper / Select"),
-                ("N / B", "Callout / Highlight"),
+                ("N / T / B / A", "Callout / Text / Highlight / Arrow"),
+                ("P / G", "Pin / Trace"),
+                ("C / K", "Calibration / Pin last"),
+                ("⌘Z / ⇧⌘Z", "Undo / redo markings"),
+                ("Del", "Delete selected marking"),
                 ("Tab", "Hide interface"),
-                ("Esc", "Cancel tool"),
+                ("Esc", "Cancel drag / pick / tool"),
             ] {
                 ui.horizontal(|ui| {
                     theme::keycap(ui, &p, key);
@@ -1046,8 +1406,11 @@ fn tool_icon(tool: Tool) -> Icon {
     match tool {
         Tool::Select => Icon::Cursor,
         Tool::Callout => Icon::Callout,
+        Tool::Text => Icon::Text,
         Tool::Highlight => Icon::Highlight,
-        Tool::Measure => Icon::Measure,
+        Tool::Arrow => Icon::Arrow,
+        Tool::Pin => Icon::Pin,
+        Tool::Trace => Icon::Trace,
         Tool::QuickCaliper => Icon::Caliper,
     }
 }

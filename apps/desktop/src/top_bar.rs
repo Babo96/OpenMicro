@@ -1,8 +1,9 @@
 //! Title bar, instrument strip and status bar.
 
 use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Button, ComboBox, CornerRadius, FontFamily, FontId, Frame,
-    Layout, Margin, Panel, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, pos2, vec2, Align, Align2, Button, Color32, ComboBox, CornerRadius, FontFamily, FontId,
+    Frame, Layout, Margin, Panel, Painter, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
 
 use crate::app::{OpenMicroApp, Preset, Workspace};
@@ -364,19 +365,18 @@ impl OpenMicroApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                        let hint = "Space Freeze · F8 Snap · F Fit · 1 100% · Tab Hide UI";
+                        let hint = "Space Freeze · F8 Snap · M Caliper · N Callout · C Calibrate · Tab Hide UI";
                         ui.label(RichText::new(hint).size(10.5).color(p.text_faint));
                         status_sep(ui, &p);
 
-                        // Calibration chip: amber dot + text (never colour alone)
-                        let (cdot, _) = ui.allocate_exact_size(vec2(8.0, 7.0), Sense::hover());
-                        ui.painter().circle_filled(cdot.center(), 3.0, p.warning);
-                        ui.label(
-                            RichText::new("Uncalibrated · px")
-                                .size(11.0)
-                                .color(p.warning)
-                                .strong(),
-                        );
+                        // Calibration chip: clickable, dot + text (never colour alone)
+                        let (cal_text, calibrated) = self.mark.calibration_chip();
+                        let cal_fg = if calibrated { p.success } else { p.warning };
+                        if calibration_chip(ui, &p, &cal_text, cal_fg, self.mark.calib_window)
+                            .clicked()
+                        {
+                            self.toggle_calibration_window();
+                        }
                         status_sep(ui, &p);
                         ui.label(
                             RichText::new(format!("Zoom {}", self.zoom_text()))
@@ -553,6 +553,41 @@ fn rec_pill(ui: &mut Ui, secs: f32) {
         galley,
         overlay::DANGER,
     );
+}
+
+/// Clickable calibration chip: status dot + text, tinted by calibration state.
+fn calibration_chip(ui: &mut Ui, p: &Palette, text: &str, fg: Color32, active: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        FontId::new(11.0, FontFamily::Proportional),
+        fg,
+    );
+    let w = galley.size().x + 19.0 + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 20.0), Sense::click());
+    let hovered = resp.hovered();
+    let bg = if active {
+        alpha(fg, 36)
+    } else if hovered {
+        alpha(fg, 24)
+    } else {
+        alpha(fg, 12)
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, alpha(fg, if active || hovered { 180 } else { 90 })),
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(pos2(rect.left() + 11.0, rect.center().y), 3.0, fg);
+    painter.galley(
+        pos2(rect.left() + 19.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    let _ = p;
+    resp.on_hover_text("Calibration — click to pick two points on a known length (C)")
 }
 
 fn status_sep(ui: &mut Ui, p: &Palette) {

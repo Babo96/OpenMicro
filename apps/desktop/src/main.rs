@@ -7,14 +7,20 @@
 //! - [`top_bar`]: title bar, instrument strip, status bar
 //! - [`controls_panel`]: icon rail, context panel (Capture), inspector
 //! - [`camera_view`]: canvas, pan/zoom, overlays, floating toolbar
+//! - [`marking`]: marking/measurement state, screen↔image transform, pure helpers
+//! - [`marking_canvas`]: canvas marking/caliper interaction, overlay painting, inline labels
+//! - [`calibration_ui`]: non-modal calibration window
 //! - [`dock`]: bottom dock (Measurements, Markings, Layers, History, Processing, Histogram)
 //! - [`widgets`] / [`icons`]: shared custom widgets and vector icons
 
 mod app;
+mod calibration_ui;
 mod camera_view;
 mod controls_panel;
 mod dock;
 mod icons;
+mod marking;
+mod marking_canvas;
 mod placeholders;
 mod session;
 mod theme;

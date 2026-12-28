@@ -760,7 +760,7 @@ pub fn format_fps(fps: f32) -> String {
 }
 
 /// `YYYYMMDD_HHMMSS` in UTC, derived from the Unix clock without extra crates.
-fn utc_stamp() -> String {
+pub(crate) fn utc_stamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
