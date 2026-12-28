@@ -1,0 +1,874 @@
+//! Application state and the per-frame orchestration for the OpenMicro shell.
+
+use std::path::PathBuf;
+
+use eframe::egui::{self, Context, Key, Modifiers, Pos2, Rect, Ui, Vec2};
+use om_core::controls::{ids, ControlValue};
+use om_core::frame::PixelFormat;
+
+use crate::dock::DockTab;
+use crate::session::{format_fps, CameraSession, SessionStatus};
+use crate::theme::{self, Palette};
+use crate::widgets::{Histogram, Toast, ToastKind};
+
+/// Zoom limits in "image pixels per physical screen pixel" (1.0 = 100%).
+pub const MIN_ZOOM: f32 = 0.05;
+pub const MAX_ZOOM: f32 = 40.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Workspace {
+    Live,
+    Analysis,
+}
+
+impl Workspace {
+    pub const ALL: [(Workspace, &'static str); 2] =
+        [(Workspace::Live, "Live"), (Workspace::Analysis, "Analysis")];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Preset {
+    Solder,
+    InspectPcb,
+    ReadIc,
+    PhotographBoard,
+    ReverseEngineer,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 5] = [
+        Preset::Solder,
+        Preset::InspectPcb,
+        Preset::ReadIc,
+        Preset::PhotographBoard,
+        Preset::ReverseEngineer,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Solder => "Solder",
+            Preset::InspectPcb => "Inspect PCB",
+            Preset::ReadIc => "Read IC marking",
+            Preset::PhotographBoard => "Photograph board",
+            Preset::ReverseEngineer => "Reverse-engineer",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Preset::Solder => "Lean low-latency layout, panels and dock hidden",
+            Preset::InspectPcb => "Full inspection layout, Measurements dock",
+            Preset::ReadIc => "Contrast-forward look, Markings dock",
+            Preset::PhotographBoard => "Neutral colour, Histogram dock",
+            Preset::ReverseEngineer => "Layers dock, neutral manual-style look",
+        }
+    }
+
+    /// Accent dot colour for the preset chip.
+    pub fn ink(self, p: &Palette) -> egui::Color32 {
+        match self {
+            Preset::Solder => p.exposure,
+            Preset::InspectPcb => p.accent,
+            Preset::ReadIc => p.measurement,
+            Preset::PhotographBoard => p.wb,
+            Preset::ReverseEngineer => p.success,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RailTab {
+    Capture,
+    Library,
+    Layers,
+    Measures,
+    History,
+}
+
+impl RailTab {
+    pub const ALL: [RailTab; 5] = [
+        RailTab::Capture,
+        RailTab::Library,
+        RailTab::Layers,
+        RailTab::Measures,
+        RailTab::History,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RailTab::Capture => "Cam",
+            RailTab::Library => "Lib",
+            RailTab::Layers => "Layers",
+            RailTab::Measures => "Meas",
+            RailTab::History => "Hist",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            RailTab::Capture => "Capture",
+            RailTab::Library => "Library",
+            RailTab::Layers => "Layers",
+            RailTab::Measures => "Measurements",
+            RailTab::History => "History",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Select,
+    Callout,
+    Highlight,
+    Measure,
+    QuickCaliper,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 5] = [
+        Tool::Select,
+        Tool::Callout,
+        Tool::Highlight,
+        Tool::Measure,
+        Tool::QuickCaliper,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Callout => "Callout",
+            Tool::Highlight => "Highlight",
+            Tool::Measure => "Measure",
+            Tool::QuickCaliper => "Quick Caliper",
+        }
+    }
+
+    pub fn shortcut(self) -> &'static str {
+        match self {
+            Tool::Select => "V",
+            Tool::Callout => "N",
+            Tool::Highlight => "B",
+            Tool::Measure => "M",
+            Tool::QuickCaliper => "M",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Drag to pan, scroll to zoom",
+            Tool::Callout => "Callout placement arrives with the marking tools (M2)",
+            Tool::Highlight => "Highlight boxes arrive with the marking tools (M2)",
+            Tool::Measure => {
+                "Measure: click two points on the image · Esc cancels · values in px (uncalibrated)"
+            }
+            Tool::QuickCaliper => {
+                "Quick Caliper: click two points on the image · Esc cancels · values in px (uncalibrated)"
+            }
+        }
+    }
+
+    pub fn paints_calipers(self) -> bool {
+        matches!(self, Tool::Measure | Tool::QuickCaliper)
+    }
+}
+
+/// A two-point caliper stored in image pixel coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct Caliper {
+    pub a: Pos2,
+    pub b: Pos2,
+}
+
+impl Caliper {
+    pub fn length_px(&self) -> f32 {
+        (self.b - self.a).length()
+    }
+}
+
+/// Canvas view transform. `zoom` is image pixels → physical screen pixels
+/// (1.0 = 100%, one image pixel per physical display pixel); `pan` is the offset
+/// of the image centre from the canvas centre in logical points.
+#[derive(Clone, Debug)]
+pub struct CanvasState {
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub fit_zoom: f32,
+    pub fit_requested: bool,
+    /// True while the view is in "Fit" mode, so window/canvas resizes re-fit.
+    pub fit_active: bool,
+    pub last_dims: [u32; 2],
+    pub last_rect: Rect,
+}
+
+impl Default for CanvasState {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            fit_zoom: 1.0,
+            fit_requested: true,
+            fit_active: true,
+            last_dims: [0, 0],
+            last_rect: Rect::NOTHING,
+        }
+    }
+}
+
+pub struct OpenMicroApp {
+    pub session: CameraSession,
+
+    // Chrome / layout
+    pub dark: bool,
+    pub time: f64,
+    pub workspace: Workspace,
+    pub preset: Preset,
+    pub preset_touched: bool,
+    pub rail_tab: RailTab,
+    pub dock_tab: DockTab,
+    pub tool: Tool,
+    pub show_left: bool,
+    pub show_inspector: bool,
+    pub show_dock: bool,
+    /// Tab toggles a chrome-free canvas (focus mode).
+    pub focus_mode: bool,
+    /// Last measured dock height, used to lift the toast stack.
+    pub dock_height: f32,
+
+    // Capture state
+    pub frozen: bool,
+    pub recording: bool,
+    pub rec_started: f64,
+    pub last_snap: Option<PathBuf>,
+
+    // Canvas + annotations
+    pub canvas: CanvasState,
+    pub calipers: Vec<Caliper>,
+    pub pending_point: Option<Pos2>,
+
+    // Inspector selection (control id)
+    pub selected_control: Option<String>,
+
+    // Toasts
+    pub toasts: Vec<Toast>,
+
+    // Histogram
+    pub histogram: Option<Histogram>,
+    hist_key: Option<(u64, u64)>,
+    hist_tick: u32,
+
+    /// Logical points per physical pixel, cached each frame from the egui context.
+    pub ppp: f32,
+}
+
+impl OpenMicroApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        let session = CameraSession::start_fake();
+        tracing::info!(
+            camera = %session.camera_name(),
+            format = %session.format_summary(),
+            status = ?session.status,
+            "camera session started"
+        );
+        Self {
+            session,
+            dark: true,
+            time: 0.0,
+            workspace: Workspace::Live,
+            preset: Preset::InspectPcb,
+            preset_touched: false,
+            rail_tab: RailTab::Capture,
+            dock_tab: DockTab::Measurements,
+            tool: Tool::Select,
+            show_left: true,
+            show_inspector: true,
+            show_dock: true,
+            focus_mode: false,
+            dock_height: 0.0,
+            frozen: false,
+            recording: false,
+            rec_started: 0.0,
+            last_snap: None,
+            canvas: CanvasState::default(),
+            calipers: Vec::new(),
+            pending_point: None,
+            selected_control: None,
+            toasts: Vec::new(),
+            histogram: None,
+            hist_key: None,
+            hist_tick: 0,
+            ppp: 1.0,
+        }
+    }
+
+    pub fn palette(&self) -> Palette {
+        Palette::for_mode(self.dark)
+    }
+
+    pub fn is_solder(&self) -> bool {
+        self.preset == Preset::Solder
+    }
+
+    // -----------------------------------------------------------------------
+    // Notifications
+    // -----------------------------------------------------------------------
+
+    pub fn toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) {
+        if self.toasts.len() >= 4 {
+            self.toasts.remove(0);
+        }
+        self.toasts.push(Toast {
+            kind,
+            title: title.into(),
+            detail,
+            created: self.time,
+            duration: 5.0,
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Frame orchestration
+    // -----------------------------------------------------------------------
+
+    /// Runs before any UI: poll frames, shortcuts, texture upload, histogram.
+    pub fn frame_begin(&mut self, ctx: &Context) {
+        self.time = ctx.input(|i| i.time);
+
+        // 1. Pull newest frame from the channel and react to status changes.
+        let before = self.session.status.clone();
+        self.session.poll_frames();
+        if before != self.session.status {
+            match &self.session.status {
+                SessionStatus::NoFrames => self.toast(
+                    ToastKind::Warning,
+                    "Camera stopped sending frames",
+                    Some("Keeping the last frame — waiting for the stream to resume.".into()),
+                ),
+                SessionStatus::Live if before == SessionStatus::NoFrames => {
+                    self.toast(ToastKind::Success, "Camera stream resumed", None)
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Keyboard shortcuts (never while a text field / drag value is editing).
+        self.handle_shortcuts(ctx);
+
+        // 3. Upload the newest frame unless the view is frozen.
+        if !self.frozen {
+            let nearest = self.canvas.zoom >= 8.0;
+            self.session.upload(ctx, nearest);
+        }
+
+        // 4. Histogram: recompute on every ~10th new displayed frame.
+        if let Some(frame) = self.session.displayed.clone() {
+            let key = (frame.seq, frame.timestamp_ns);
+            if self.hist_key != Some(key) {
+                self.hist_key = Some(key);
+                self.hist_tick = self.hist_tick.wrapping_add(1);
+                if (self.histogram.is_none() || self.hist_tick % 10 == 0)
+                    && frame.format == PixelFormat::Rgba8
+                {
+                    if let Some(h) =
+                        Histogram::from_rgba(frame.width, frame.height, &frame.data)
+                    {
+                        self.histogram = Some(h);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs after the UI: toasts and repaint scheduling.
+    pub fn frame_end(&mut self, ctx: &Context) {
+        let p = self.palette();
+        let dock_visible = self.dock_visible();
+        let bottom_offset = 30.0 + if dock_visible { self.dock_height } else { 0.0 } + 8.0;
+        let now = self.time;
+        crate::widgets::show_toasts(ctx, &p, &mut self.toasts, now, bottom_offset);
+
+        match self.session.status {
+            SessionStatus::Live => ctx.request_repaint_after(std::time::Duration::from_millis(8)),
+            SessionStatus::NoFrames => ctx.request_repaint_after(std::time::Duration::from_millis(120)),
+            _ => {}
+        }
+        if self.recording || !self.toasts.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    pub fn dock_visible(&self) -> bool {
+        self.show_dock
+            && !self.is_solder()
+            && !self.focus_mode
+            && self.workspace != Workspace::Analysis
+    }
+
+    // -----------------------------------------------------------------------
+    // Shortcuts
+    // -----------------------------------------------------------------------
+
+    fn handle_shortcuts(&mut self, ctx: &Context) {
+        if ctx.egui_wants_keyboard_input() {
+            // The user is typing in a numeric field; let the widget have the keys.
+            return;
+        }
+        let keys = [
+            Key::Space,
+            Key::F,
+            Key::Num1,
+            Key::F8,
+            Key::F9,
+            Key::Plus,
+            Key::Equals,
+            Key::Minus,
+            Key::Tab,
+            Key::Escape,
+            Key::M,
+            Key::V,
+            Key::N,
+            Key::B,
+            Key::Z,
+        ];
+        // Consume our keys so focused buttons don't also react to Space/Tab.
+        let pressed: Vec<Key> = ctx.input_mut(|i| {
+            keys.iter()
+                .copied()
+                .filter(|k| i.consume_key(Modifiers::NONE, *k))
+                .collect()
+        });
+        for key in pressed {
+            match key {
+                Key::Space => self.toggle_freeze(),
+                Key::F8 => self.do_snap(),
+                Key::F9 => self.toggle_record(),
+                Key::F => self.fit_view(),
+                Key::Num1 => self.zoom_to_100(),
+                Key::Plus | Key::Equals => self.zoom_by(1.25, None),
+                Key::Minus => self.zoom_by(0.8, None),
+                Key::Z => self.cycle_zoom(),
+                Key::Tab => self.toggle_focus_mode(),
+                Key::Escape => self.escape(),
+                Key::M => self.set_tool(Tool::QuickCaliper),
+                Key::V => self.cancel_tool(),
+                Key::N => self.set_tool(Tool::Callout),
+                Key::B => self.set_tool(Tool::Highlight),
+                _ => {}
+            }
+        }
+    }
+
+    fn escape(&mut self) {
+        if self.tool != Tool::Select || self.pending_point.is_some() {
+            self.tool = Tool::Select;
+            self.pending_point = None;
+        } else if self.focus_mode {
+            self.focus_mode = false;
+        }
+    }
+
+    pub fn toggle_focus_mode(&mut self) {
+        self.focus_mode = !self.focus_mode;
+    }
+
+    pub fn toggle_theme(&mut self, ctx: &Context) {
+        self.dark = !self.dark;
+        theme::set_mode(ctx, self.dark);
+        ctx.request_repaint();
+    }
+
+    // -----------------------------------------------------------------------
+    // Actions
+    // -----------------------------------------------------------------------
+
+    pub fn toggle_freeze(&mut self) {
+        self.frozen = !self.frozen;
+    }
+
+    pub fn toggle_record(&mut self) {
+        if self.recording {
+            self.recording = false;
+            let secs = (self.time - self.rec_started).max(0.0);
+            self.toast(
+                ToastKind::Info,
+                format!("Recording stopped · {:.0}s", secs),
+                Some("Nothing was written — the encoder lands in a later milestone.".into()),
+            );
+        } else {
+            self.recording = true;
+            self.rec_started = self.time;
+            self.toast(
+                ToastKind::Info,
+                "Recording started",
+                Some("Preview only: the REC timer is visual, no clip is written yet.".into()),
+            );
+        }
+    }
+
+    pub fn rec_elapsed(&self) -> f32 {
+        if self.recording {
+            ((self.time - self.rec_started).max(0.0)) as f32
+        } else {
+            0.0
+        }
+    }
+
+    /// Save the currently visible frame (the frozen frame if frozen).
+    pub fn do_snap(&mut self) {
+        let Some(frame) = self.session.displayed.clone() else {
+            self.toast(
+                ToastKind::Warning,
+                "Nothing to capture yet",
+                Some("No frame has been received from the camera.".into()),
+            );
+            return;
+        };
+        let dir = CameraSession::snap_dir();
+        match CameraSession::save_snap(&frame, &dir) {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "snap.png".into());
+                let detail = path.display().to_string();
+                tracing::info!("saved snap {detail}");
+                self.last_snap = Some(path);
+                self.toast(ToastKind::Success, format!("Saved {name}"), Some(detail));
+            }
+            Err(e) => {
+                tracing::warn!("snap failed: {e}");
+                self.toast(ToastKind::Error, "Snap failed", Some(e));
+            }
+        }
+    }
+
+    pub fn apply_control(&mut self, index: usize, value: ControlValue) {
+        match self.session.set_control(index, value) {
+            Ok(()) => {
+                if let Some(c) = self.session.controls.get(index) {
+                    self.selected_control = Some(c.id.clone());
+                }
+                self.preset_touched = true;
+            }
+            Err(e) => self.toast(ToastKind::Error, "Control could not be set", Some(e)),
+        }
+    }
+
+    pub fn open_camera(&mut self, index: usize) {
+        match self.session.open_camera(index) {
+            Ok(()) => {
+                self.frozen = false;
+                self.canvas.fit_requested = true;
+                self.canvas.pan = Vec2::ZERO;
+                self.histogram = None;
+                self.hist_key = None;
+                self.hist_tick = 0;
+                self.selected_control = None;
+                self.apply_preset_defaults(self.preset);
+                self.preset_touched = false;
+                let name = self.session.camera_name();
+                self.toast(ToastKind::Info, format!("Opened {name}"), None);
+            }
+            Err(e) => self
+                .toast(ToastKind::Error, "Could not open camera", Some(e)),
+        }
+    }
+
+    pub fn change_format(&mut self, index: usize) {
+        if index == self.session.format_index && self.session.status == SessionStatus::Live {
+            return;
+        }
+        match self.session.select_format(index) {
+            Ok(()) => {
+                self.frozen = false;
+                self.canvas.fit_requested = true;
+                self.canvas.pan = Vec2::ZERO;
+                self.histogram = None;
+                self.hist_key = None;
+                self.hist_tick = 0;
+                let label = self.session.format_summary();
+                self.toast(ToastKind::Info, format!("Live format: {label}"), None);
+            }
+            Err(e) => self.toast(ToastKind::Error, "Format not changed", Some(e)),
+        }
+    }
+
+    pub fn set_workspace(&mut self, ws: Workspace) {
+        if ws == Workspace::Analysis {
+            // Solder forces the Live workspace; leaving it switches to the
+            // nearest full-inspection preset.
+            if self.is_solder() {
+                self.apply_preset(Preset::InspectPcb);
+            }
+            self.tool = Tool::Select;
+            self.pending_point = None;
+        }
+        self.workspace = ws;
+    }
+
+    /// Preset selection: starting configuration, not a mode. Solder hides the
+    /// side panels and dock; the other presets put the right dock tab forward.
+    pub fn apply_preset(&mut self, preset: Preset) {
+        self.preset = preset;
+        self.preset_touched = false;
+        if preset == Preset::Solder {
+            self.workspace = Workspace::Live;
+            self.tool = Tool::Select;
+            self.pending_point = None;
+        } else if self.workspace == Workspace::Live {
+            match preset {
+                Preset::InspectPcb => {
+                    self.rail_tab = RailTab::Capture;
+                    self.dock_tab = DockTab::Measurements;
+                }
+                Preset::ReadIc => {
+                    self.rail_tab = RailTab::Capture;
+                    self.dock_tab = DockTab::Markings;
+                }
+                Preset::PhotographBoard => {
+                    self.rail_tab = RailTab::Capture;
+                    self.dock_tab = DockTab::Histogram;
+                }
+                Preset::ReverseEngineer => {
+                    self.rail_tab = RailTab::Capture;
+                    self.dock_tab = DockTab::Layers;
+                }
+                Preset::Solder => {}
+            }
+        }
+        self.apply_preset_defaults(preset);
+        self.toast(
+            ToastKind::Info,
+            format!("Preset: {}", preset.label()),
+            Some(preset.description().to_string()),
+        );
+    }
+
+    /// Starting control values from docs/ui-design.md §8.1 (only for controls
+    /// the device actually exposes; everything else is left alone).
+    fn apply_preset_defaults(&mut self, preset: Preset) {
+        let wanted: &[(&str, i64)] = match preset {
+            Preset::Solder => &[
+                (ids::BRIGHTNESS, 50),
+                (ids::CONTRAST, 56),
+                (ids::SATURATION, 55),
+            ],
+            Preset::ReadIc => &[
+                (ids::BRIGHTNESS, 52),
+                (ids::CONTRAST, 72),
+                (ids::SATURATION, 24),
+            ],
+            _ => &[
+                (ids::BRIGHTNESS, 50),
+                (ids::CONTRAST, 50),
+                (ids::SATURATION, 50),
+            ],
+        };
+        let controls = self.session.controls.clone();
+        for (id, value) in wanted {
+            let Some(index) = controls.iter().position(|c| c.id == *id) else {
+                continue;
+            };
+            if controls[index].current != ControlValue::Int(*value) {
+                if let Err(e) = self.session.set_control(index, ControlValue::Int(*value)) {
+                    tracing::warn!("preset default failed for {id}: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn reset_layout(&mut self) {
+        self.show_left = true;
+        self.show_inspector = true;
+        self.show_dock = true;
+        self.focus_mode = false;
+        self.rail_tab = RailTab::Capture;
+        self.dock_tab = match self.preset {
+            Preset::ReadIc => DockTab::Markings,
+            Preset::PhotographBoard => DockTab::Histogram,
+            Preset::ReverseEngineer => DockTab::Layers,
+            _ => DockTab::Measurements,
+        };
+        self.tool = Tool::Select;
+        self.pending_point = None;
+        self.canvas.fit_requested = true;
+        self.canvas.pan = Vec2::ZERO;
+        self.toast(ToastKind::Info, "Layout reset", None);
+    }
+
+    // -----------------------------------------------------------------------
+    // Canvas tools / zoom
+    // -----------------------------------------------------------------------
+
+    pub fn set_tool(&mut self, tool: Tool) {
+        if self.tool != tool {
+            self.tool = tool;
+            self.pending_point = None;
+        }
+    }
+
+    pub fn cancel_tool(&mut self) {
+        self.tool = Tool::Select;
+        self.pending_point = None;
+    }
+
+    /// Plain click on the canvas at `pos` (screen points) while `img_rect` is the
+    /// on-screen rectangle of the image and `scale` is points per image pixel.
+    pub fn canvas_clicked(&mut self, pos: Pos2, img_rect: Rect, scale: f32) {
+        if !self.tool.paints_calipers() || scale <= 0.0 || !img_rect.contains(pos) {
+            return;
+        }
+        let pt = ((pos - img_rect.min) / scale).to_pos2();
+        // Guard against sub-pixel drift from the division above.
+        let pt = Pos2::new(pt.x.max(0.0), pt.y.max(0.0));
+        match self.pending_point.take() {
+            None => self.pending_point = Some(pt),
+            Some(a) => {
+                if (pt - a).length() >= 1.0 {
+                    self.calipers.push(Caliper { a, b: pt });
+                }
+            }
+        }
+    }
+
+    /// Zoom around `anchor` (or the canvas centre) keeping the image point under
+    /// it fixed. Does nothing before the canvas has been laid out once.
+    pub fn zoom_by(&mut self, factor: f32, anchor: Option<Pos2>) {
+        let rect = self.canvas.last_rect;
+        if rect.width() <= 1.0 || rect.height() <= 1.0 {
+            self.canvas.zoom = (self.canvas.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+            self.canvas.fit_requested = false;
+            self.canvas.fit_active = false;
+            return;
+        }
+        let anchor = anchor.unwrap_or_else(|| rect.center());
+        let old = self.canvas.zoom;
+        let new = (old * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (new - old).abs() < 1e-6 {
+            return;
+        }
+        let ratio = new / old;
+        let center = rect.center() + self.canvas.pan;
+        self.canvas.pan = anchor - rect.center() - (anchor - center) * ratio;
+        self.canvas.zoom = new;
+        self.canvas.fit_requested = false;
+        self.canvas.fit_active = false;
+        self.clamp_pan(rect);
+    }
+
+    /// Keep at least a corner of the image inside the canvas after panning/zooming.
+    pub fn clamp_pan(&mut self, rect: Rect) {
+        let Some(frame) = self.session.displayed.as_ref() else {
+            self.canvas.pan = Vec2::ZERO;
+            return;
+        };
+        let scale = self.point_scale();
+        let half_w = frame.width as f32 * scale * 0.5;
+        let half_h = frame.height as f32 * scale * 0.5;
+        let margin = 48.0;
+        let max_x = (half_w + rect.width() * 0.5 - margin).max(0.0);
+        let max_y = (half_h + rect.height() * 0.5 - margin).max(0.0);
+        self.canvas.pan.x = self.canvas.pan.x.clamp(-max_x, max_x);
+        self.canvas.pan.y = self.canvas.pan.y.clamp(-max_y, max_y);
+    }
+
+    /// Logical points per image pixel for the current zoom.
+    pub fn point_scale(&self) -> f32 {
+        // `zoom` is physical pixels per image pixel; convert with the DPI factor
+        // stored by the canvas painter (defaults to 1.0 before the first paint).
+        self.canvas.zoom / self.ppp
+    }
+
+    pub fn fit_view(&mut self) {
+        self.canvas.fit_requested = true;
+    }
+
+    pub fn zoom_to_100(&mut self) {
+        if (self.canvas.zoom - 1.0).abs() < 1e-4 {
+            return;
+        }
+        self.zoom_by(1.0 / self.canvas.zoom, None);
+    }
+
+    /// Z cycles Fit → 100 → 200 → 400 → 800% → Fit.
+    pub fn cycle_zoom(&mut self) {
+        let presets = [1.0_f32, 2.0, 4.0, 8.0];
+        let threshold = self.canvas.zoom * 1.02;
+        match presets.iter().copied().find(|z| *z > threshold) {
+            Some(z) => self.zoom_by(z / self.canvas.zoom, None),
+            None => self.fit_view(),
+        }
+    }
+
+    pub fn zoom_percent(&self) -> f32 {
+        self.canvas.zoom * 100.0
+    }
+
+    // -----------------------------------------------------------------------
+    // Small formatting helpers shared by panels
+    // -----------------------------------------------------------------------
+
+    pub fn measured_fps_text(&self) -> String {
+        if self.session.status == SessionStatus::Live && self.session.fps > 0.0 {
+            format!("{} fps", format_fps(self.session.fps))
+        } else {
+            "— fps".into()
+        }
+    }
+
+    pub fn zoom_text(&self) -> String {
+        let z = self.zoom_percent();
+        if z >= 100.0 {
+            format!("{z:.0}%")
+        } else {
+            format!("{z:.1}%")
+        }
+    }
+}
+
+/// Bounds the top-level UI so `OpenMicroApp::ui` stays small.
+pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
+    if app.focus_mode {
+        app.focus_only_ui(ui);
+        return;
+    }
+    app.ui_title_bar(ui);
+    app.ui_instrument_strip(ui);
+    app.ui_status_bar(ui);
+
+    if app.dock_visible() {
+        app.ui_dock_panel(ui);
+    } else {
+        app.dock_height = 0.0;
+    }
+
+    if !app.is_solder() {
+        if app.show_left {
+            app.ui_left_rail(ui);
+            app.ui_context_panel(ui);
+        }
+        if app.show_inspector {
+            app.ui_inspector(ui);
+        }
+    }
+
+    app.ui_central(ui);
+}
+
+impl eframe::App for OpenMicroApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.frame_begin(&ctx);
+        build_ui(self, ui, &ctx);
+        self.frame_end(&ctx);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.palette().window.to_normalized_gamma_f32()
+    }
+}
