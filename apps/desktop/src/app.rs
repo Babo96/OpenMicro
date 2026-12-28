@@ -188,6 +188,16 @@ pub struct OpenMicroApp {
 
     /// Logical points per physical pixel, cached each frame from the egui context.
     pub ppp: f32,
+
+    // Board Scan + two-sided alignment
+    pub board_scan: crate::board_scan::BoardScanState,
+    pub two_sided: crate::board_scan::TwoSidedState,
+    pub board_scan_ui: crate::board_scan_ui::BoardScanUi,
+    /// Auto-align request waiting one spinner frame before it runs.
+    pub two_sided_pending: Option<om_align::AlignMethod>,
+    pub two_sided_spinner_shown: bool,
+    /// Time of the last successful tile capture (canvas confirmation badge).
+    pub board_capture_flash: f64,
 }
 
 impl OpenMicroApp {
@@ -225,6 +235,12 @@ impl OpenMicroApp {
             hist_key: None,
             hist_tick: 0,
             ppp: 1.0,
+            board_scan: crate::board_scan::BoardScanState::new(),
+            two_sided: crate::board_scan::TwoSidedState::default(),
+            board_scan_ui: crate::board_scan_ui::BoardScanUi::new(),
+            two_sided_pending: None,
+            two_sided_spinner_shown: false,
+            board_capture_flash: f64::NEG_INFINITY,
         }
     }
 
@@ -293,6 +309,18 @@ impl OpenMicroApp {
         // 2. Keyboard shortcuts (never while a text field / drag value is editing).
         self.handle_shortcuts(ctx);
 
+        // 2b. Board Scan: auto-capture + throttled live overlap hint. Skipped
+        // while the two-sided alignment window is in front.
+        if self.board_scan.mode_active && !self.two_sided.open {
+            if let Some(frame) = self.session.displayed.clone() {
+                let now = self.time;
+                match self.board_scan.auto_tick(&frame, now) {
+                    Some(res) => self.report_board_capture(res),
+                    None => self.board_scan.maybe_update_overlap(&frame, now),
+                }
+            }
+        }
+
         // 3. Upload the newest frame unless the view is frozen.
         if !self.frozen {
             let nearest = self.canvas.zoom >= 8.0;
@@ -331,8 +359,11 @@ impl OpenMicroApp {
             SessionStatus::NoFrames => ctx.request_repaint_after(std::time::Duration::from_millis(120)),
             _ => {}
         }
-        if self.is_recording() || !self.toasts.is_empty() {
+        if self.is_recording() || !self.toasts.is_empty() || self.board_scan.mode_active {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.two_sided_pending.is_some() {
+            ctx.request_repaint();
         }
     }
 
@@ -348,6 +379,15 @@ impl OpenMicroApp {
     // -----------------------------------------------------------------------
 
     fn handle_shortcuts(&mut self, ctx: &Context) {
+        // The two-sided alignment window owns the keyboard while it is open:
+        // Esc closes it, everything else is ignored so captures/snaps do not
+        // fire behind the window.
+        if self.two_sided.open {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.two_sided.open = false;
+            }
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             // The user is typing in a text field / inline label; let it have the keys.
             return;
@@ -356,6 +396,7 @@ impl OpenMicroApp {
             Key::Space,
             Key::F,
             Key::Num1,
+            Key::F7,
             Key::F8,
             Key::F9,
             Key::Plus,
@@ -387,6 +428,7 @@ impl OpenMicroApp {
         for key in pressed {
             match key {
                 Key::Space => self.toggle_freeze(),
+                Key::F7 => self.board_scan_f7(),
                 Key::F8 => self.do_snap(),
                 Key::F9 => self.toggle_record(),
                 Key::F => self.fit_view(),
@@ -941,6 +983,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     if app.focus_mode {
         app.focus_only_ui(ui);
         app.ui_calibration_window(_ctx);
+        app.ui_two_sided_window(_ctx);
         return;
     }
     app.ui_title_bar(ui);
@@ -965,6 +1008,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
 
     app.ui_central(ui);
     app.ui_calibration_window(_ctx);
+    app.ui_two_sided_window(_ctx);
 }
 
 impl eframe::App for OpenMicroApp {

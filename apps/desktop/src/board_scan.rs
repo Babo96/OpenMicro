@@ -1,0 +1,2100 @@
+//! Board Scan (tile stitching) and two-sided front/back alignment state.
+//!
+//! Everything in this module is UI-independent so the whole workflow can be
+//! tested headless:
+//!
+//! * [`BoardSide`] / [`SideScan`] — one independent `om_stitch::StitchSession`
+//!   per board side, with friendly error mapping, cached preview and cached
+//!   full-resolution composite.
+//! * [`BoardScanState`] — the two sides, the active side, mode/auto-capture
+//!   flags and a live overlap hint derived from phase correlation between the
+//!   last accepted tile and the current live frame.
+//! * [`TwoSidedState`] — the front/back composites, the registration
+//!   transform (`om_align::MirrorTransform`), auto / manual alignment, nudges,
+//!   a cached overlay preview and PNG/JSON exports.
+//!
+//! UI painting lives in `board_scan_ui.rs`.
+
+use std::path::{Path, PathBuf};
+
+use om_align::{
+    align_sides, apply_manual_pairs, detect_holes, overlay, warp_image, AlignConfig, AlignError,
+    AlignMethod, AlignmentMethod, AlignmentResult, DetectedHole, HoleDetectionConfig,
+    MirrorTransform, RgbaImage as AlignImage,
+};
+use om_core::frame::{Frame, PixelFormat};
+use om_stitch::{
+    phase_correlation_shift, RgbaImage as StitchImage, StitchConfig, StitchError, StitchSession,
+    TilePlacement,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::session::CameraSession;
+
+/// Long side of the mosaic preview shown in the Board Scan panel.
+pub const PANEL_PREVIEW_MAX_DIM: u32 = 1024;
+/// Long side of the overlay preview in the two-sided alignment window.
+pub const ALIGN_PREVIEW_MAX_DIM: u32 = 1400;
+/// Long side of the raw side images uploaded as textures for manual picking.
+pub const PANE_TEXTURE_MAX_DIM: u32 = 1200;
+/// Minimum interval between two live overlap estimates.
+pub const OVERLAP_ESTIMATE_INTERVAL_S: f64 = 0.4;
+/// How long a moved, steady scene must stay still before auto-capture fires.
+pub const AUTO_STABLE_S: f64 = 0.8;
+/// Cyan X-ray tint used for the aligned back side (overlay + exports).
+pub const BACK_TINT: [u8; 3] = [0x5A, 0xD1, 0xE6];
+
+const OVERLAP_WORK_DIM: u32 = 320;
+/// Minimum overlap (fraction of the smaller tile) that is likely to stitch.
+const OVERLAP_MIN_FRACTION: f32 = 0.12;
+/// Above this fraction the view is essentially the last tile again.
+const OVERLAP_COVERED_FRACTION: f32 = 0.94;
+const OVERLAP_MIN_NCC: f32 = 0.30;
+const OVERLAP_MIN_PEAK_RATIO: f32 = 1.10;
+
+/// Mean absolute gray-level difference (0..255) that counts as "the board
+/// moved" relative to the last accepted tile.
+const AUTO_MOVE_DIFF: f32 = 6.0;
+/// Frame-to-frame mean absolute difference below which the scene is "steady".
+const AUTO_STILL_DIFF: f32 = 2.5;
+/// A failed auto-capture is not retried until the scene changed by at least
+/// this much relative to the attempted frame.
+const AUTO_RETRY_DIFF: f32 = 3.0;
+const AUTO_THUMB_SIDE: u32 = 32;
+
+// ---------------------------------------------------------------------------
+// Friendly error text
+// ---------------------------------------------------------------------------
+
+/// Map an `om-stitch` error to an actionable, user-facing sentence.
+pub fn friendly_stitch_error(e: &StitchError) -> String {
+    match e {
+        StitchError::NoOverlap | StitchError::Unreliable { .. } => {
+            "No overlap found — move the board so it overlaps the previous tile (~30–50%).".into()
+        }
+        StitchError::TooFewFeatures(_) => {
+            "Not enough texture/detail to match — add light or overlap more of the board.".into()
+        }
+        StitchError::TooMuchRotationOrScale => {
+            "Too much rotation/zoom change — keep rotation under ~15° and don't change zoom."
+                .into()
+        }
+        StitchError::CanvasTooLarge { w, h } => format!(
+            "Mosaic canvas would be {w}×{h} px — over the size limit. Reset this side or undo tiles."
+        ),
+        StitchError::NoTiles => "No tiles captured yet — capture a first tile.".into(),
+        StitchError::InvalidImage(msg) => format!("This frame can't be used as a tile ({msg})."),
+        StitchError::UnsafeTransform => {
+            "The last tile placement was unstable — undo the last tile and try a different overlap."
+                .into()
+        }
+        StitchError::Io(msg) => format!("Stitching failed: {msg}"),
+    }
+}
+
+/// Map an `om-align` error to an actionable, user-facing sentence.
+pub fn friendly_align_error(e: &AlignError) -> String {
+    match e {
+        AlignError::ImageTooSmall => "The composite is too small to align.".into(),
+        AlignError::MaskNotFound => {
+            "Could not find the board outline — try Holes or Manual pick.".into()
+        }
+        AlignError::NotEnoughFeatures => {
+            "Not enough matching holes/features — try another method or Manual pick.".into()
+        }
+        AlignError::LowConfidence { best } => match best {
+            Some(b) => format!(
+                "Alignment confidence too low (best {b:.2}) — try another method or Manual pick."
+            ),
+            None => "Alignment confidence too low — try another method or Manual pick.".into(),
+        },
+        AlignError::DegeneratePoints => {
+            "The picked points are coincident or collinear — pick more spread-out holes.".into()
+        }
+        AlignError::SingularTransform => {
+            "The alignment transform is singular — pick points further apart.".into()
+        }
+        AlignError::InvalidInput(m) => format!("Invalid alignment input: {m}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frames -> engine images
+// ---------------------------------------------------------------------------
+
+/// Validate an RGBA8 [`Frame`] and copy it into an `om_stitch::RgbaImage`.
+pub fn frame_to_stitch_image(frame: &Frame) -> Result<StitchImage, String> {
+    if frame.format != PixelFormat::Rgba8 {
+        return Err(friendly_stitch_error(&StitchError::InvalidImage(format!(
+            "frame format {} is not RGBA8",
+            frame.format
+        ))));
+    }
+    let need = frame.width as u64 * frame.height as u64 * 4;
+    if frame.width == 0 || frame.height == 0 || frame.data.len() as u64 != need {
+        return Err(friendly_stitch_error(&StitchError::InvalidImage(format!(
+            "frame buffer is {} bytes for {}×{} RGBA",
+            frame.data.len(),
+            frame.width,
+            frame.height
+        ))));
+    }
+    StitchImage::new(
+        frame.width,
+        frame.height,
+        frame.data[..need as usize].to_vec(),
+    )
+    .map_err(|e| friendly_stitch_error(&e))
+}
+
+/// Convert an `om_stitch::RgbaImage` into the `om_align` image type.
+pub fn stitch_to_align_image(img: StitchImage) -> Result<AlignImage, String> {
+    AlignImage::from_rgba(img.width, img.height, img.rgba)
+        .map_err(|e| format!("invalid mosaic image: {e}"))
+}
+
+// ---------------------------------------------------------------------------
+// Board side + per-side state
+// ---------------------------------------------------------------------------
+
+/// Which side of the board is being scanned.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum BoardSide {
+    Front,
+    Back,
+}
+
+impl BoardSide {
+    pub const ALL: [BoardSide; 2] = [BoardSide::Front, BoardSide::Back];
+
+    pub fn index(self) -> usize {
+        match self {
+            BoardSide::Front => 0,
+            BoardSide::Back => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BoardSide::Front => "Front",
+            BoardSide::Back => "Back",
+        }
+    }
+
+    pub fn lower(self) -> &'static str {
+        match self {
+            BoardSide::Front => "front",
+            BoardSide::Back => "back",
+        }
+    }
+}
+
+/// State of one side of the board: its stitch session plus caches.
+pub struct SideScan {
+    pub session: StitchSession,
+    pub last_placement: Option<TilePlacement>,
+    pub last_error: Option<String>,
+    /// Cached panel preview (`render_preview(PANEL_PREVIEW_MAX_DIM)`).
+    pub preview: Option<StitchImage>,
+    pub preview_dirty: bool,
+    /// Bumped every time `preview` is (re)built; texture cache key.
+    pub preview_version: u64,
+    /// Bumped on every tile change; cache key for composites / alignment.
+    pub generation: u64,
+    composite: Option<StitchImage>,
+    composite_generation: u64,
+    /// PNG written by "Finish side".
+    pub finished_path: Option<PathBuf>,
+}
+
+impl Default for SideScan {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SideScan {
+    pub fn new() -> Self {
+        Self {
+            session: StitchSession::new(StitchConfig::default()),
+            last_placement: None,
+            last_error: None,
+            preview: None,
+            preview_dirty: false,
+            preview_version: 0,
+            generation: 0,
+            composite: None,
+            composite_generation: u64::MAX,
+            finished_path: None,
+        }
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.session.tile_count()
+    }
+
+    /// Register a captured frame as the next tile of this side.
+    ///
+    /// On error the session, preview and placement are left untouched and
+    /// `last_error` holds the friendly message.
+    pub fn capture(&mut self, frame: &Frame) -> Result<TilePlacement, String> {
+        let image = match frame_to_stitch_image(frame) {
+            Ok(img) => img,
+            Err(msg) => {
+                self.last_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        match self.session.add_tile(image) {
+            Ok(p) => {
+                self.last_placement = Some(p.clone());
+                self.last_error = None;
+                self.preview_dirty = true;
+                self.generation = self.generation.wrapping_add(1);
+                self.composite = None;
+                self.finished_path = None;
+                Ok(p)
+            }
+            Err(e) => {
+                let msg = friendly_stitch_error(&e);
+                self.last_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Remove the most recent tile. Returns `false` when the side is empty.
+    pub fn undo_last(&mut self) -> bool {
+        if self.session.remove_last() {
+            self.last_placement = self.session.placements().last().cloned();
+            self.last_error = None;
+            self.preview_dirty = true;
+            self.generation = self.generation.wrapping_add(1);
+            self.composite = None;
+            self.finished_path = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Forget all tiles of this side.
+    pub fn reset(&mut self) {
+        self.session.reset();
+        self.last_placement = None;
+        self.last_error = None;
+        self.preview = None;
+        self.preview_dirty = false;
+        self.preview_version = self.preview_version.wrapping_add(1);
+        self.generation = self.generation.wrapping_add(1);
+        self.composite = None;
+        self.finished_path = None;
+    }
+
+    /// Rebuild the cached panel preview when tiles changed since the last call.
+    pub fn ensure_preview(&mut self) {
+        if !self.preview_dirty {
+            return;
+        }
+        self.preview_dirty = false;
+        self.preview_version = self.preview_version.wrapping_add(1);
+        if self.session.tile_count() == 0 {
+            self.preview = None;
+            return;
+        }
+        match self.session.render_preview(PANEL_PREVIEW_MAX_DIM) {
+            Ok(img) => self.preview = Some(img),
+            Err(e) => {
+                self.preview = None;
+                self.last_error = Some(friendly_stitch_error(&e));
+            }
+        }
+    }
+
+    /// Take the cached full-resolution composite when it is still valid.
+    fn take_cached_composite(&mut self) -> Option<StitchImage> {
+        if let Some(c) = self.composite.take() {
+            if self.composite_generation == self.generation {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn cache_composite(&mut self, img: StitchImage) {
+        self.composite_generation = self.generation;
+        self.composite = Some(img);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live overlap estimate
+// ---------------------------------------------------------------------------
+
+/// Hint about how the current live view overlaps the last accepted tile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverlapEstimate {
+    /// Shift of the live view relative to the last tile in working pixels
+    /// (positive = the live content moved right/down).
+    pub shift_px: [f32; 2],
+    /// Approximate overlap of the two tile rectangles, fraction of the smaller
+    /// tile's area.
+    pub overlap_fraction: f32,
+    /// True when capturing now is likely to succeed and adds new area.
+    pub ready: bool,
+    /// Short user-facing hint.
+    pub hint: String,
+    /// Phase-correlation normalised cross-correlation of the estimate.
+    pub ncc: f32,
+}
+
+/// Nearest-neighbour downscale to grayscale RGBA (for phase correlation).
+fn gray_work(img: &StitchImage, max_dim: u32) -> StitchImage {
+    let long = img.width.max(img.height).max(1);
+    let step = long.div_ceil(max_dim.max(1)).max(1);
+    let w = img.width.div_ceil(step).max(1);
+    let h = img.height.div_ceil(step).max(1);
+    let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    let sw = img.width as usize;
+    for oy in 0..h {
+        let sy = ((oy * step) as usize).min(img.height as usize - 1);
+        for ox in 0..w {
+            let sx = ((ox * step) as usize).min(sw - 1);
+            let i = (sy * sw + sx) * 4;
+            let l = ((img.rgba[i] as u32 * 77 + img.rgba[i + 1] as u32 * 150 + img.rgba[i + 2] as u32 * 29)
+                >> 8) as u8;
+            let o = ((oy * w + ox) as usize) * 4;
+            rgba[o] = l;
+            rgba[o + 1] = l;
+            rgba[o + 2] = l;
+            rgba[o + 3] = 255;
+        }
+    }
+    StitchImage {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+/// Estimate how `live` overlaps `tile` using phase correlation on small
+/// grayscale working images. Returns `None` when the estimate is not reliable.
+pub fn estimate_live_overlap(tile: &StitchImage, live: &Frame) -> Option<OverlapEstimate> {
+    let live_img = frame_to_stitch_image(live).ok()?;
+    let a = gray_work(tile, OVERLAP_WORK_DIM);
+    let b = gray_work(&live_img, OVERLAP_WORK_DIM);
+    if a.width < 32 || a.height < 32 || b.width < 32 || b.height < 32 {
+        return None;
+    }
+    let est = phase_correlation_shift(&a, &b).ok()?;
+    if !est.shift_x.is_finite() || !est.shift_y.is_finite() {
+        return None;
+    }
+    if est.ncc < OVERLAP_MIN_NCC || est.peak_ratio < OVERLAP_MIN_PEAK_RATIO {
+        return None;
+    }
+    // Content at b(x, y) corresponds to a(x - shift_x, y - shift_y), so the
+    // live view's rectangle starts at (-shift_x, -shift_y) in a's frame.
+    let (aw, ah) = (a.width as f64, a.height as f64);
+    let (bw, bh) = (b.width as f64, b.height as f64);
+    let x0 = -est.shift_x;
+    let y0 = -est.shift_y;
+    let ix = (aw.min(x0 + bw) - 0.0f64.max(x0)).max(0.0);
+    let iy = (ah.min(y0 + bh) - 0.0f64.max(y0)).max(0.0);
+    let min_area = (aw * ah).min(bw * bh);
+    let fraction = if min_area > 0.0 {
+        ((ix * iy) / min_area).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+
+    let (ready, hint) = if fraction > OVERLAP_COVERED_FRACTION {
+        (false, "Already covered — pan further to a new area".to_string())
+    } else if fraction >= OVERLAP_MIN_FRACTION {
+        (
+            true,
+            format!("Overlap est. {:.0}% — ready", fraction * 100.0),
+        )
+    } else {
+        (
+            false,
+            "Move to overlap the previous tile (~30–50%)".to_string(),
+        )
+    };
+    Some(OverlapEstimate {
+        shift_px: [est.shift_x as f32, est.shift_y as f32],
+        overlap_fraction: fraction,
+        ready,
+        hint,
+        ncc: est.ncc,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Board Scan state
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct AutoCapture {
+    /// Thumbnail of the last accepted tile (reference for "did the board move").
+    ref_thumb: Option<Vec<u8>>,
+    prev_thumb: Option<Vec<u8>>,
+    last_attempt: Option<Vec<u8>>,
+    stable_since: Option<f64>,
+}
+
+/// Board Scan workflow state: two independent sides, live overlap hint and
+/// optional auto-capture.
+pub struct BoardScanState {
+    pub sides: [SideScan; 2],
+    pub active_side: BoardSide,
+    pub mode_active: bool,
+    pub auto_capture: bool,
+    pub overlap_estimate: Option<OverlapEstimate>,
+    last_overlap_at: Option<f64>,
+    auto: AutoCapture,
+}
+
+impl Default for BoardScanState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoardScanState {
+    pub fn new() -> Self {
+        Self {
+            sides: [SideScan::new(), SideScan::new()],
+            active_side: BoardSide::Front,
+            mode_active: false,
+            auto_capture: false,
+            overlap_estimate: None,
+            last_overlap_at: None,
+            auto: AutoCapture::default(),
+        }
+    }
+
+    pub fn side(&self, side: BoardSide) -> &SideScan {
+        &self.sides[side.index()]
+    }
+
+    pub fn side_mut(&mut self, side: BoardSide) -> &mut SideScan {
+        &mut self.sides[side.index()]
+    }
+
+    pub fn active(&self) -> &SideScan {
+        self.side(self.active_side)
+    }
+
+    pub fn tile_count(&self, side: BoardSide) -> usize {
+        self.side(side).tile_count()
+    }
+
+    /// Enter Board Scan mode (keeps existing tiles).
+    pub fn enter_mode(&mut self) {
+        self.mode_active = true;
+        self.overlap_estimate = None;
+        self.last_overlap_at = None;
+        self.auto.prev_thumb = None;
+        self.auto.stable_since = None;
+        self.auto.last_attempt = None;
+    }
+
+    /// Leave Board Scan mode (keeps tiles, transforms and saved paths).
+    pub fn exit_mode(&mut self) {
+        self.mode_active = false;
+        self.auto_capture = false;
+        self.overlap_estimate = None;
+        self.last_overlap_at = None;
+        self.auto.prev_thumb = None;
+        self.auto.stable_since = None;
+    }
+
+    /// Capture the frame as the next tile of the active side.
+    pub fn capture_tile(&mut self, frame: &Frame) -> Result<TilePlacement, String> {
+        let idx = self.active_side.index();
+        let res = self.sides[idx].capture(frame);
+        let thumb = frame_thumb(frame);
+        match &res {
+            Ok(_) => {
+                self.overlap_estimate = None;
+                self.last_overlap_at = None;
+                self.auto.last_attempt = thumb.clone();
+                self.auto.ref_thumb = thumb.clone();
+                self.auto.prev_thumb = thumb;
+                self.auto.stable_since = None;
+            }
+            Err(_) => {
+                // Remember what we tried so auto-capture does not spam the
+                // same rejected scene; wait for it to move.
+                self.auto.last_attempt = thumb;
+                self.auto.stable_since = None;
+            }
+        }
+        res
+    }
+
+    pub fn undo_last(&mut self) -> bool {
+        let idx = self.active_side.index();
+        let ok = self.sides[idx].undo_last();
+        if ok {
+            self.overlap_estimate = None;
+            self.last_overlap_at = None;
+            self.auto.ref_thumb = None;
+            self.auto.stable_since = None;
+            self.auto.last_attempt = None;
+        }
+        ok
+    }
+
+    pub fn reset_side(&mut self) {
+        let idx = self.active_side.index();
+        self.sides[idx].reset();
+        self.overlap_estimate = None;
+        self.last_overlap_at = None;
+        self.auto.ref_thumb = None;
+        self.auto.prev_thumb = None;
+        self.auto.stable_since = None;
+        self.auto.last_attempt = None;
+    }
+
+    pub fn set_active_side(&mut self, side: BoardSide) {
+        if self.active_side != side {
+            self.active_side = side;
+            self.overlap_estimate = None;
+            self.last_overlap_at = None;
+            self.auto.prev_thumb = None;
+            self.auto.stable_since = None;
+            self.auto.last_attempt = None;
+        }
+    }
+
+    /// Rebuild the active side's cached preview when it is dirty.
+    pub fn ensure_preview(&mut self) {
+        let idx = self.active_side.index();
+        self.sides[idx].ensure_preview();
+    }
+
+    /// Full-resolution composite of one side.
+    pub fn composite(&self, side: BoardSide) -> Result<StitchImage, String> {
+        self.side(side)
+            .session
+            .render()
+            .map_err(|e| friendly_stitch_error(&e))
+    }
+
+    /// Full-resolution composite of one side, reusing the cached composite
+    /// when it is still valid (consumes the cache).
+    pub fn side_composite(&mut self, side: BoardSide) -> Result<StitchImage, String> {
+        if let Some(cached) = self.side_mut(side).take_cached_composite() {
+            return Ok(cached);
+        }
+        let res = self.composite(side);
+        if let Err(msg) = &res {
+            let s = self.side_mut(side);
+            s.last_error = Some(msg.clone());
+        }
+        res
+    }
+
+    /// `true` when both sides have at least one tile.
+    pub fn both_ready(&self) -> bool {
+        self.sides[0].tile_count() > 0 && self.sides[1].tile_count() > 0
+    }
+
+    /// Render a side's composite, save it as `board_<side>_<slug>.png` in
+    /// `dir`, and mark the side as finished.
+    pub fn finish_side(&mut self, side: BoardSide, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let img = self.side_composite(side)?;
+        let path = unique_path(dir, &format!("board_{}_{slug}.png", side.lower()));
+        let (w, h) = (img.width, img.height);
+        let rgba = img.rgba.clone();
+        save_rgba_png(w, h, rgba, &path)?;
+        let s = self.side_mut(side);
+        s.cache_composite(img);
+        s.finished_path = Some(path.clone());
+        Ok(path)
+    }
+
+    /// Recompute the overlap hint from the current live frame (no throttle).
+    /// Clears the hint when there is no tile on the active side.
+    pub fn overlap_estimate(&mut self, live_frame: &Frame) {
+        let idx = self.active_side.index();
+        let Some(last_tile) = self.sides[idx].session.tiles().last() else {
+            self.overlap_estimate = None;
+            return;
+        };
+        self.overlap_estimate = estimate_live_overlap(&last_tile.image, live_frame);
+    }
+
+    /// Throttled variant used by the app loop: updates at most every
+    /// [`OVERLAP_ESTIMATE_INTERVAL_S`] while Board Scan is active.
+    pub fn maybe_update_overlap(&mut self, live_frame: &Frame, now: f64) {
+        if !self.mode_active {
+            self.overlap_estimate = None;
+            self.last_overlap_at = None;
+            return;
+        }
+        let idx = self.active_side.index();
+        if self.sides[idx].tile_count() == 0 {
+            self.overlap_estimate = None;
+            return;
+        }
+        if let Some(t) = self.last_overlap_at {
+            if now - t < OVERLAP_ESTIMATE_INTERVAL_S && now >= t {
+                return;
+            }
+        }
+        self.last_overlap_at = Some(now);
+        self.overlap_estimate(live_frame);
+    }
+
+    /// Auto-capture tick, called once per frame with the displayed frame and
+    /// the current time in seconds.
+    ///
+    /// Fires when auto-capture is enabled, the scene differs enough from the
+    /// last accepted tile, and it has then stayed steady for
+    /// [`AUTO_STABLE_S`]. A rejected scene is not retried until it changes.
+    pub fn auto_tick(&mut self, frame: &Frame, now: f64) -> Option<Result<TilePlacement, String>> {
+        if !self.mode_active || !self.auto_capture {
+            self.auto.prev_thumb = None;
+            self.auto.stable_since = None;
+            return None;
+        }
+        let thumb = frame_thumb(frame)?;
+        let idx = self.active_side.index();
+        let has_tiles = self.sides[idx].tile_count() > 0;
+        let moved = if !has_tiles {
+            true
+        } else {
+            match &self.auto.ref_thumb {
+                Some(r) => mean_abs_diff(r, &thumb) > AUTO_MOVE_DIFF,
+                None => true,
+            }
+        };
+        let moving = self
+            .auto
+            .prev_thumb
+            .as_ref()
+            .is_some_and(|p| mean_abs_diff(p, &thumb) > AUTO_STILL_DIFF);
+        self.auto.prev_thumb = Some(thumb.clone());
+        if moving || !moved {
+            self.auto.stable_since = None;
+            return None;
+        }
+        let stable_since = *self.auto.stable_since.get_or_insert(now);
+        if now - stable_since < AUTO_STABLE_S {
+            return None;
+        }
+        if let Some(last) = &self.auto.last_attempt {
+            if mean_abs_diff(last, &thumb) < AUTO_RETRY_DIFF {
+                return None;
+            }
+        }
+        self.auto.last_attempt = Some(thumb);
+        self.auto.stable_since = None;
+        Some(self.capture_tile(frame))
+    }
+}
+
+/// 32×32 grayscale thumbnail used for auto-capture motion checks.
+fn frame_thumb(frame: &Frame) -> Option<Vec<u8>> {
+    if frame.format != PixelFormat::Rgba8 {
+        return None;
+    }
+    let need = frame.width as u64 * frame.height as u64 * 4;
+    if frame.width < AUTO_THUMB_SIDE
+        || frame.height < AUTO_THUMB_SIDE
+        || frame.data.len() as u64 != need
+    {
+        return None;
+    }
+    let n = AUTO_THUMB_SIDE;
+    let mut out = vec![0u8; (n * n) as usize];
+    let sw = frame.width as usize;
+    let sh = frame.height as usize;
+    for ty in 0..n {
+        for tx in 0..n {
+            // Box average over the corresponding source cell.
+            let x0 = (tx as usize * sw) / n as usize;
+            let x1 = (((tx + 1) as usize * sw) / n as usize).max(x0 + 1).min(sw);
+            let y0 = (ty as usize * sh) / n as usize;
+            let y1 = (((ty + 1) as usize * sh) / n as usize).max(y0 + 1).min(sh);
+            let mut sum = 0u64;
+            let mut count = 0u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * sw + x) * 4;
+                    sum += (frame.data[i] as u64 * 77
+                        + frame.data[i + 1] as u64 * 150
+                        + frame.data[i + 2] as u64 * 29)
+                        >> 8;
+                    count += 1;
+                }
+            }
+            out[(ty * n + tx) as usize] = if count > 0 { (sum / count) as u8 } else { 0 };
+        }
+    }
+    Some(out)
+}
+
+fn mean_abs_diff(a: &[u8], b: &[u8]) -> f32 {
+    if a.len() != b.len() || a.is_empty() {
+        return f32::INFINITY;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(x, y)| x.abs_diff(*y) as u64)
+        .sum();
+    sum as f32 / a.len() as f32
+}
+
+// ---------------------------------------------------------------------------
+// Two-sided alignment state
+// ---------------------------------------------------------------------------
+
+/// Compact, serialisable summary of an alignment result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlignSummary {
+    /// `Shape` | `Holes` | `Combined` | `Manual`.
+    pub method: String,
+    pub confidence: f32,
+    pub inliers: usize,
+    pub residual_rms_px: f64,
+    pub rotation_deg: f64,
+    pub scale: f64,
+    pub mirrored: bool,
+    pub notes: Vec<String>,
+}
+
+impl AlignSummary {
+    pub fn from_result(r: &AlignmentResult) -> Self {
+        Self {
+            method: method_label(r.method).to_string(),
+            confidence: r.confidence,
+            inliers: r.inliers,
+            residual_rms_px: r.residual_rms_px,
+            rotation_deg: r.transform.rotation_deg,
+            scale: r.transform.scale,
+            mirrored: r.transform.mirrored,
+            notes: r.notes.clone(),
+        }
+    }
+
+    /// One-line summary used in the window header and the panel status.
+    pub fn line(&self) -> String {
+        format!(
+            "{} · conf {:.2} · {} inlier{} · RMS {:.2} px · rot {:.1}° · scale ×{:.3}",
+            self.method,
+            self.confidence,
+            self.inliers,
+            if self.inliers == 1 { "" } else { "s" },
+            self.residual_rms_px,
+            self.rotation_deg,
+            self.scale
+        )
+    }
+}
+
+pub fn method_label(m: AlignmentMethod) -> &'static str {
+    match m {
+        AlignmentMethod::Shape => "Shape",
+        AlignmentMethod::Holes => "Holes",
+        AlignmentMethod::Combined => "Combined",
+        AlignmentMethod::Manual => "Manual",
+    }
+}
+
+/// Requested auto-alignment strategy label.
+pub fn align_request_label(m: AlignMethod) -> &'static str {
+    match m {
+        AlignMethod::Auto => "Auto",
+        AlignMethod::Shape => "Shape",
+        AlignMethod::Holes => "Holes",
+        AlignMethod::Combined => "Combined",
+        AlignMethod::Manual => "Manual",
+    }
+}
+
+/// One manually picked front/back correspondence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManualPair {
+    pub front: [f64; 2],
+    pub back: [f64; 2],
+}
+
+/// Manual point-pair picking state (full-resolution image coordinates).
+#[derive(Clone, Debug, Default)]
+pub struct ManualPickState {
+    /// Whether the manual pick panes replace the overlay preview.
+    pub active: bool,
+    pub front_pts: Vec<[f64; 2]>,
+    pub back_pts: Vec<[f64; 2]>,
+    /// Detected holes of the front composite (for snapping / drawing).
+    pub front_holes: Vec<DetectedHole>,
+    pub back_holes: Vec<DetectedHole>,
+    /// Front point clicked and waiting for its back counterpart.
+    pub pending_front: Option<[f64; 2]>,
+    /// Back point clicked first and waiting for its front counterpart.
+    pub pending_back: Option<[f64; 2]>,
+    pub error: Option<String>,
+}
+
+impl ManualPickState {
+    pub fn pair_count(&self) -> usize {
+        self.front_pts.len().min(self.back_pts.len())
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending_front.is_some() || self.pending_back.is_some()
+    }
+
+    /// `true` when at least two pairs exist and no click is pending.
+    pub fn ready(&self) -> bool {
+        self.pair_count() >= 2 && !self.has_pending()
+    }
+
+    pub fn pairs(&self) -> Vec<ManualPair> {
+        self.front_pts
+            .iter()
+            .zip(self.back_pts.iter())
+            .map(|(&front, &back)| ManualPair { front, back })
+            .collect()
+    }
+
+    /// Remove the most recent complete pair (and any pending click).
+    pub fn undo_pair(&mut self) -> bool {
+        self.pending_front = None;
+        self.pending_back = None;
+        self.error = None;
+        let removed = self.front_pts.pop().is_some();
+        self.back_pts.pop();
+        removed
+    }
+
+    pub fn clear_pairs(&mut self) {
+        self.front_pts.clear();
+        self.back_pts.clear();
+        self.pending_front = None;
+        self.pending_back = None;
+        self.error = None;
+    }
+
+    /// Register a click on the Front pane. Returns `true` when it completed a
+    /// pair with a pending Back click.
+    pub fn click_front(&mut self, pt: [f64; 2]) -> bool {
+        self.error = None;
+        if let Some(back) = self.pending_back.take() {
+            self.front_pts.push(pt);
+            self.back_pts.push(back);
+            true
+        } else {
+            self.pending_front = Some(pt);
+            false
+        }
+    }
+
+    /// Register a click on the Back pane. Returns `true` when it completed a
+    /// pair with a pending Front click.
+    pub fn click_back(&mut self, pt: [f64; 2]) -> bool {
+        self.error = None;
+        if let Some(front) = self.pending_front.take() {
+            self.front_pts.push(front);
+            self.back_pts.push(pt);
+            true
+        } else {
+            self.pending_back = Some(pt);
+            false
+        }
+    }
+
+    /// Snap `pt` (full-res image coordinates) to the nearest detected hole
+    /// within `max_dist` (full-res pixels), otherwise return `pt` unchanged.
+    pub fn snap_hole(holes: &[DetectedHole], pt: [f64; 2], max_dist: f64) -> [f64; 2] {
+        let mut best: Option<(f64, [f64; 2])> = None;
+        for h in holes {
+            let dx = h.position[0] - pt[0];
+            let dy = h.position[1] - pt[1];
+            let d = (dx * dx + dy * dy).sqrt();
+            if d <= max_dist && best.map_or(true, |(bd, _)| d < bd) {
+                best = Some((d, h.position));
+            }
+        }
+        best.map_or(pt, |(_, p)| p)
+    }
+
+    /// Short instruction / progress line for the manual section.
+    pub fn status_hint(&self) -> String {
+        if self.pending_front.is_some() {
+            "Pending point on Front — now click the matching point on the Back pane.".into()
+        } else if self.pending_back.is_some() {
+            "Pending point on Back — now click the matching point on the Front pane.".into()
+        } else if self.pair_count() == 0 {
+            "Click a hole (or feature) on Front, then the matching one on Back.".into()
+        } else if self.pair_count() < 2 {
+            "1 pair — add at least one more pair spread across the board.".into()
+        } else {
+            format!(
+                "{} pairs — add more or Apply manual alignment ({} more improves accuracy).",
+                self.pair_count(),
+                if self.pair_count() >= 3 { "another" } else { "one" }
+            )
+        }
+    }
+}
+
+/// Cache key for the overlay preview (front/back content, transform, opacity).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PreviewKey {
+    pub generation: u64,
+    pub transform: [u64; 6],
+    pub opacity_milli: u32,
+}
+
+/// Persisted alignment sidecar (JSON).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedAlignment {
+    pub front_size: [u32; 2],
+    pub back_size: [u32; 2],
+    /// Back pixel -> front pixel mirrored similarity.
+    pub transform: MirrorTransform,
+    pub summary: AlignSummary,
+    /// True when the user nudged the transform after the last fit.
+    pub adjusted: bool,
+    pub manual_pairs: Vec<ManualPair>,
+}
+
+/// Front/back registration state for the two-sided alignment window.
+pub struct TwoSidedState {
+    /// Whether the alignment window is shown.
+    pub open: bool,
+    pub front: Option<AlignImage>,
+    pub back: Option<AlignImage>,
+    pub transform: Option<MirrorTransform>,
+    pub summary: Option<AlignSummary>,
+    pub result: Option<AlignmentResult>,
+    /// Last alignment error (friendly text), cleared on success.
+    pub status_error: Option<String>,
+    /// Back tint opacity of the overlay preview, `0..=1`.
+    pub opacity: f32,
+    /// True when the transform was nudged / flipped after the last fit.
+    pub adjusted: bool,
+    pub manual: ManualPickState,
+    /// Bumped whenever the front/back composites are replaced.
+    pub generation: u64,
+    /// Board Scan side generations the composites were built from.
+    pub front_source: u64,
+    pub back_source: u64,
+    /// Last exported file (shown in the window).
+    pub last_export: Option<PathBuf>,
+    preview: Option<AlignImage>,
+    preview_valid_key: Option<PreviewKey>,
+    /// Downscaled front/back used by every preview rebuild (costly downscale
+    /// only runs once per composite generation, so dragging the opacity
+    /// slider or nudging the transform stays responsive).
+    preview_base: Option<(u64, AlignImage, AlignImage)>,
+}
+
+impl Default for TwoSidedState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            front: None,
+            back: None,
+            transform: None,
+            summary: None,
+            result: None,
+            status_error: None,
+            opacity: 0.5,
+            adjusted: false,
+            manual: ManualPickState::default(),
+            generation: 0,
+            front_source: u64::MAX,
+            back_source: u64::MAX,
+            last_export: None,
+            preview: None,
+            preview_valid_key: None,
+            preview_base: None,
+        }
+    }
+}
+
+impl TwoSidedState {
+    /// Store new front/back composites, detect holes for manual picking and
+    /// reset the transform to the default mirrored identity guess.
+    pub fn prepare(&mut self, front: AlignImage, back: AlignImage, front_source: u64, back_source: u64) {
+        self.generation = self.generation.wrapping_add(1);
+        let hole_cfg = HoleDetectionConfig::default();
+        let front_holes = detect_holes(&front, &hole_cfg);
+        let back_holes = detect_holes(&back, &hole_cfg);
+        self.manual = ManualPickState {
+            active: false,
+            front_pts: Vec::new(),
+            back_pts: Vec::new(),
+            front_holes,
+            back_holes,
+            pending_front: None,
+            pending_back: None,
+            error: None,
+        };
+        self.transform = Some(MirrorTransform::identity_mirrored(front.width as f64));
+        self.front = Some(front);
+        self.back = Some(back);
+        self.summary = None;
+        self.result = None;
+        self.status_error = None;
+        self.adjusted = false;
+        self.preview = None;
+        self.preview_valid_key = None;
+        self.preview_base = None;
+        self.front_source = front_source;
+        self.back_source = back_source;
+    }
+
+    /// True when the stored composites were built from these board generations.
+    pub fn matches_sources(&self, front_source: u64, back_source: u64) -> bool {
+        self.front.is_some()
+            && self.back.is_some()
+            && self.front_source == front_source
+            && self.back_source == back_source
+    }
+
+    pub fn set_opacity(&mut self, opacity: f32) {
+        self.opacity = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+    }
+
+    fn front_width(&self) -> Option<f64> {
+        self.front.as_ref().map(|f| f.width as f64)
+    }
+
+    /// Reset the transform to the flipped-about-centre guess.
+    pub fn reset_transform(&mut self) {
+        let Some(w) = self.front_width() else {
+            return;
+        };
+        self.transform = Some(MirrorTransform::identity_mirrored(w));
+        self.summary = None;
+        self.result = None;
+        self.status_error = None;
+        self.adjusted = false;
+        self.manual.error = None;
+    }
+
+    /// Run automatic alignment with the requested strategy.
+    pub fn auto_align(&mut self, method: AlignMethod) -> Result<AlignmentResult, String> {
+        let (front, back) = match (&self.front, &self.back) {
+            (Some(f), Some(b)) => (f, b),
+            _ => {
+                let msg = "Both sides need a scanned composite first.".to_string();
+                self.status_error = Some(msg.clone());
+                return Err(msg);
+            }
+        };
+        let cfg = AlignConfig::with_method(method);
+        match align_sides(front, back, &cfg) {
+            Ok(res) => {
+                self.transform = Some(res.transform.clone());
+                self.summary = Some(AlignSummary::from_result(&res));
+                self.result = Some(res.clone());
+                self.status_error = None;
+                self.adjusted = false;
+                self.manual.error = None;
+                Ok(res)
+            }
+            Err(e) => {
+                let msg = friendly_align_error(&e);
+                self.status_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Fit a mirrored similarity to the manually picked point pairs.
+    pub fn apply_manual(&mut self) -> Result<AlignmentResult, String> {
+        if self.front.is_none() || self.back.is_none() {
+            let msg = "Both sides need a scanned composite first.".to_string();
+            self.status_error = Some(msg.clone());
+            return Err(msg);
+        }
+        match apply_manual_pairs(&self.manual.front_pts, &self.manual.back_pts, true) {
+            Ok(res) => {
+                self.transform = Some(res.transform.clone());
+                self.summary = Some(AlignSummary::from_result(&res));
+                self.result = Some(res.clone());
+                self.status_error = None;
+                self.manual.error = None;
+                self.adjusted = false;
+                Ok(res)
+            }
+            Err(e) => {
+                let msg = friendly_align_error(&e);
+                self.manual.error = Some(msg.clone());
+                self.status_error = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    /// Rotate the aligned back side about the front image centre by
+    /// `delta_deg` (positive = clockwise on screen).
+    pub fn nudge_rotate(&mut self, delta_deg: f64) {
+        if !delta_deg.is_finite() || delta_deg == 0.0 {
+            return;
+        }
+        let (Some(t), Some(w)) = (self.transform.clone(), self.front_width()) else {
+            return;
+        };
+        let Some(h) = self.front.as_ref().map(|f| f.height as f64) else {
+            return;
+        };
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let th = delta_deg.to_radians();
+        let (sin, cos) = th.sin_cos();
+        let tx = cx - (cos * cx - sin * cy);
+        let ty = cy - (sin * cx + cos * cy);
+        let rot = MirrorTransform::from_params(delta_deg, 1.0, (tx, ty), false);
+        self.transform = Some(rot.compose(&t));
+        self.adjusted = true;
+    }
+
+    /// Mirror the aligned back side horizontally about the front image centre.
+    pub fn flip_h(&mut self) {
+        let (Some(t), Some(w)) = (self.transform.clone(), self.front_width()) else {
+            return;
+        };
+        if let Ok(f) = MirrorTransform::from_matrix([[-1.0, 0.0, w], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) {
+            self.transform = Some(f.compose(&t));
+            self.adjusted = true;
+        }
+    }
+
+    /// Combined nudge helper: rotate about the centre, then optionally flip H.
+    pub fn nudge(&mut self, rotate_deg: f64, flip_h: bool) {
+        self.nudge_rotate(rotate_deg);
+        if flip_h {
+            self.flip_h();
+        }
+    }
+
+    /// Cache key describing the current preview inputs.
+    pub fn preview_key(&self) -> Option<PreviewKey> {
+        let t = self.transform.as_ref()?;
+        self.front.as_ref()?;
+        self.back.as_ref()?;
+        let m = &t.matrix;
+        Some(PreviewKey {
+            generation: self.generation,
+            transform: [
+                m[0][0].to_bits(),
+                m[0][1].to_bits(),
+                m[0][2].to_bits(),
+                m[1][0].to_bits(),
+                m[1][1].to_bits(),
+                m[1][2].to_bits(),
+            ],
+            opacity_milli: (self.opacity.clamp(0.0, 1.0) * 1000.0).round() as u32,
+        })
+    }
+
+    /// Rebuild the cached overlay preview when any input changed.
+    pub fn ensure_preview(&mut self) -> Result<(), String> {
+        let Some(key) = self.preview_key() else {
+            return Err("No front/back composite or transform yet.".into());
+        };
+        if self.preview_valid_key == Some(key) && self.preview.is_some() {
+            return Ok(());
+        }
+        if self.preview_base.as_ref().map(|(g, _, _)| *g) != Some(self.generation) {
+            let (front, back) = (
+                self.front.as_ref().expect("checked by preview_key"),
+                self.back.as_ref().expect("checked by preview_key"),
+            );
+            let f_p = downscale_rgba(front, ALIGN_PREVIEW_MAX_DIM);
+            let b_p = downscale_rgba(back, ALIGN_PREVIEW_MAX_DIM);
+            self.preview_base = Some((self.generation, f_p, b_p));
+        }
+        let (front_dims, back_dims) = {
+            let front = self.front.as_ref().expect("checked by preview_key");
+            let back = self.back.as_ref().expect("checked by preview_key");
+            ((front.width, front.height), (back.width, back.height))
+        };
+        let img = {
+            let (_, f_p, b_p) = self.preview_base.as_ref().expect("built above");
+            let t = self.transform.as_ref().expect("checked by preview_key");
+            build_preview_scaled(f_p, b_p, t, front_dims, back_dims, self.opacity)
+        };
+        self.preview = Some(img);
+        self.preview_valid_key = Some(key);
+        Ok(())
+    }
+
+    pub fn cached_preview(&self) -> Option<&AlignImage> {
+        self.preview.as_ref()
+    }
+
+    /// True when a preview matching the current inputs is cached.
+    pub fn preview_is_current(&self) -> bool {
+        match self.preview_key() {
+            Some(key) => self.preview_valid_key == Some(key) && self.preview.is_some(),
+            None => false,
+        }
+    }
+
+    /// Short status line for the Board Scan panel.
+    pub fn status_line(&self) -> String {
+        match (&self.summary, &self.front) {
+            (Some(s), _) => format!(
+                "Front ↔ Back: aligned ({}, conf {:.2})",
+                s.method, s.confidence
+            ),
+            (None, Some(_)) => "Front ↔ Back: not aligned yet".into(),
+            (None, None) => "Front ↔ Back: not aligned yet — open the alignment window".into(),
+        }
+    }
+
+    /// Full-resolution overlay export: aligned back (tinted cyan) over front.
+    pub fn export_overlay(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let (Some(front), Some(back), Some(t)) =
+            (&self.front, &self.back, self.transform.as_ref())
+        else {
+            return Err("No front/back composite or transform yet.".into());
+        };
+        let path = unique_path(dir, &format!("board_overlay_{slug}.png"));
+        export_overlay_to(front, back, t, self.opacity, &path)?;
+        self.last_export = Some(path.clone());
+        Ok(path)
+    }
+
+    /// Full-resolution aligned back in the front frame (transparent elsewhere).
+    pub fn export_aligned_back(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let (Some(front), Some(back), Some(t)) =
+            (&self.front, &self.back, self.transform.as_ref())
+        else {
+            return Err("No front/back composite or transform yet.".into());
+        };
+        let path = unique_path(dir, &format!("board_back_aligned_{slug}.png"));
+        export_aligned_back_to(back, t, front.width, front.height, &path)?;
+        self.last_export = Some(path.clone());
+        Ok(path)
+    }
+
+    /// Save the transform + summary as a JSON sidecar.
+    pub fn save_alignment_json(&mut self, dir: &Path, slug: &str) -> Result<PathBuf, String> {
+        let (Some(front), Some(back), Some(t), Some(summary)) = (
+            &self.front,
+            &self.back,
+            self.transform.as_ref(),
+            self.summary.as_ref(),
+        ) else {
+            return Err("Align the sides first — nothing to save yet.".into());
+        };
+        let saved = SavedAlignment {
+            front_size: [front.width, front.height],
+            back_size: [back.width, back.height],
+            transform: t.clone(),
+            summary: summary.clone(),
+            adjusted: self.adjusted,
+            manual_pairs: self.manual.pairs(),
+        };
+        let json = serde_json::to_string_pretty(&saved)
+            .map_err(|e| format!("could not serialise alignment: {e}"))?;
+        let path = unique_path(dir, &format!("board_alignment_{slug}.json"));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&path, json)
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        self.last_export = Some(path.clone());
+        Ok(path)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Image helpers: preview, downscale, export, paths
+// ---------------------------------------------------------------------------
+
+/// Downscaled dimensions whose long side is at most `max_dim` (aspect kept,
+/// never upscales, never zero).
+pub fn fit_dims(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let long = w.max(h);
+    let max_dim = max_dim.max(1);
+    if long <= max_dim {
+        return (w, h);
+    }
+    let s = max_dim as f64 / long as f64;
+    (
+        ((w as f64 * s).round() as u32).max(1),
+        ((h as f64 * s).round() as u32).max(1),
+    )
+}
+
+/// Box/area downscale of an RGBA image so its long side is at most `max_dim`.
+/// Returns a clone when the image already fits.
+pub fn downscale_rgba(img: &AlignImage, max_dim: u32) -> AlignImage {
+    let (pw, ph) = fit_dims(img.width, img.height, max_dim);
+    if (pw, ph) == (img.width, img.height) {
+        return img.clone();
+    }
+    let sw = img.width as usize;
+    let sh = img.height as usize;
+    let sx = sw as f64 / pw as f64;
+    let sy = sh as f64 / ph as f64;
+    let mut out = vec![0u8; pw as usize * ph as usize * 4];
+    for oy in 0..ph as usize {
+        let y0 = (oy as f64 * sy).floor() as usize;
+        let y1 = (((oy + 1) as f64 * sy).ceil() as usize).clamp(y0 + 1, sh);
+        for ox in 0..pw as usize {
+            let x0 = (ox as f64 * sx).floor() as usize;
+            let x1 = (((ox + 1) as f64 * sx).ceil() as usize).clamp(x0 + 1, sw);
+            let mut sum = [0u64; 4];
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * sw + x) * 4;
+                    for (c, acc) in sum.iter_mut().enumerate() {
+                        *acc += img.rgba[i + c] as u64;
+                    }
+                }
+            }
+            let n = ((y1 - y0) * (x1 - x0)) as u64;
+            let o = (oy * pw as usize + ox) * 4;
+            for (c, acc) in sum.iter().enumerate() {
+                out[o + c] = ((*acc + n / 2) / n) as u8;
+            }
+        }
+    }
+    AlignImage {
+        width: pw,
+        height: ph,
+        rgba: out,
+    }
+}
+
+/// Transform for the downscaled preview space: `T_p = S_front · T · S_back⁻¹`.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_transform(
+    t: &MirrorTransform,
+    full_front: (u32, u32),
+    preview_front: (u32, u32),
+    full_back: (u32, u32),
+    preview_back: (u32, u32),
+) -> Result<MirrorTransform, AlignError> {
+    let vx = preview_front.0 as f64 / full_front.0.max(1) as f64;
+    let vy = preview_front.1 as f64 / full_front.1.max(1) as f64;
+    // Preview coordinates are `x_p = (preview / full) * x_full`; `S_back^-1`
+    // therefore scales by `full_back / preview_back`.
+    let ux = full_back.0 as f64 / preview_back.0.max(1) as f64;
+    let uy = full_back.1 as f64 / preview_back.1.max(1) as f64;
+    let m = &t.matrix;
+    let out = [
+        [vx * m[0][0] * ux, vx * m[0][1] * uy, vx * m[0][2]],
+        [vy * m[1][0] * ux, vy * m[1][1] * uy, vy * m[1][2]],
+        [0.0, 0.0, 1.0],
+    ];
+    MirrorTransform::from_matrix(out)
+}
+
+/// Build the overlay preview (front + aligned back tinted cyan) from already
+/// downscaled composites; the transform is mapped into preview space using the
+/// full-resolution dimensions.
+pub fn build_preview_scaled(
+    front_p: &AlignImage,
+    back_p: &AlignImage,
+    transform: &MirrorTransform,
+    front_full: (u32, u32),
+    back_full: (u32, u32),
+    opacity: f32,
+) -> AlignImage {
+    let t_p = preview_transform(
+        transform,
+        front_full,
+        (front_p.width, front_p.height),
+        back_full,
+        (back_p.width, back_p.height),
+    )
+    .unwrap_or_else(|_| transform.clone());
+    let warped = warp_image(back_p, &t_p, front_p.width, front_p.height);
+    overlay(front_p, &warped, opacity, Some(BACK_TINT))
+}
+
+/// Build the overlay preview (front + aligned back tinted cyan) at a
+/// downscaled size (long side at most [`ALIGN_PREVIEW_MAX_DIM`]).
+///
+/// Convenience entry point for tests/tools; the window uses the cached
+/// two-step path ([`TwoSidedState::ensure_preview`], which keeps the
+/// downscaled composites between opacity / nudge changes).
+#[allow(dead_code)]
+pub fn build_preview(
+    front: &AlignImage,
+    back: &AlignImage,
+    transform: &MirrorTransform,
+    opacity: f32,
+) -> AlignImage {
+    let f_p = downscale_rgba(front, ALIGN_PREVIEW_MAX_DIM);
+    let b_p = downscale_rgba(back, ALIGN_PREVIEW_MAX_DIM);
+    build_preview_scaled(
+        &f_p,
+        &b_p,
+        transform,
+        (front.width, front.height),
+        (back.width, back.height),
+        opacity,
+    )
+}
+
+/// `~/Pictures/OpenMicro/boards` (falls back below `./OpenMicro`).
+pub fn boards_dir() -> PathBuf {
+    CameraSession::snap_dir().join("boards")
+}
+
+/// UTC timestamp slug `YYYYMMDD_HHMMSS` for exported file names.
+pub fn utc_slug() -> String {
+    crate::session::utc_stamp()
+}
+
+/// `dir/name`, or `dir/<stem>_2.<ext>`, `_3`, … when the file already exists.
+pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
+    let mut path = dir.join(name);
+    if !path.exists() {
+        return path;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s, Some(e)),
+        None => (name, None),
+    };
+    for n in 2..10_000u32 {
+        let candidate = match ext {
+            Some(e) => format!("{stem}_{n}.{e}"),
+            None => format!("{stem}_{n}"),
+        };
+        path = dir.join(candidate);
+        if !path.exists() {
+            return path;
+        }
+    }
+    path
+}
+
+/// Write tightly packed RGBA8 bytes as a PNG, creating parent directories.
+pub fn save_rgba_png(width: u32, height: u32, rgba: Vec<u8>, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+    }
+    let buf = image::RgbaImage::from_raw(width, height, rgba)
+        .ok_or_else(|| "could not wrap the image for PNG export".to_string())?;
+    buf.save(path)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))
+}
+
+/// Full-resolution overlay (aligned back tinted cyan, `opacity`) written to `path`.
+pub fn export_overlay_to(
+    front: &AlignImage,
+    back: &AlignImage,
+    transform: &MirrorTransform,
+    opacity: f32,
+    path: &Path,
+) -> Result<(), String> {
+    let warped = warp_image(back, transform, front.width, front.height);
+    let out = overlay(front, &warped, opacity, Some(BACK_TINT));
+    save_rgba_png(out.width, out.height, out.rgba, path)
+}
+
+/// Full-resolution aligned back warped into a `front_w × front_h` frame.
+pub fn export_aligned_back_to(
+    back: &AlignImage,
+    transform: &MirrorTransform,
+    front_w: u32,
+    front_h: u32,
+    path: &Path,
+) -> Result<(), String> {
+    let warped = warp_image(back, transform, front_w, front_h);
+    save_rgba_png(warped.width, warped.height, warped.rgba, path)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use om_align::synth::{generate, SynthSpec};
+
+    fn frame_from_stitch(img: &StitchImage) -> Frame {
+        Frame::new(
+            "test",
+            1,
+            1,
+            img.width,
+            img.height,
+            PixelFormat::Rgba8,
+            Bytes::copy_from_slice(&img.rgba),
+        )
+    }
+
+    fn flat_frame(w: u32, h: u32, level: u8) -> Frame {
+        Frame::new(
+            "test",
+            1,
+            1,
+            w,
+            h,
+            PixelFormat::Rgba8,
+            Bytes::from(vec![level; (w * h * 4) as usize]),
+        )
+    }
+
+    /// Four overlapping tiles cropped from a synthetic PCB (50% horizontal step).
+    fn synthetic_tiles() -> Vec<Frame> {
+        let board = om_stitch::synthetic::generate_pcb(1200, 700, 0xB0A2D);
+        let (tw, th) = (480, 340);
+        [240.0, 480.0, 720.0, 960.0]
+            .iter()
+            .map(|&cx| {
+                let tile =
+                    om_stitch::synthetic::crop_tile(&board, cx, 350.0, tw, th, 0.0, 1.0, 1.0);
+                frame_from_stitch(&tile)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn error_mapping_is_actionable() {
+        let msg = |e: StitchError| friendly_stitch_error(&e);
+        assert!(msg(StitchError::NoOverlap).contains("No overlap found"));
+        assert!(msg(StitchError::Unreliable {
+            confidence: 0.1,
+            inliers: 2
+        })
+        .contains("No overlap found"));
+        assert!(msg(StitchError::TooFewFeatures("x".into())).contains("texture"));
+        assert!(msg(StitchError::TooMuchRotationOrScale).contains("rotation"));
+        let canvas = msg(StitchError::CanvasTooLarge { w: 9000, h: 9000 });
+        assert!(canvas.contains("9000×9000") && canvas.contains("size limit"));
+        assert!(msg(StitchError::NoTiles).contains("No tiles"));
+        assert!(msg(StitchError::InvalidImage("tiny".into())).contains("can't be used as a tile"));
+        assert!(msg(StitchError::UnsafeTransform).contains("unstable"));
+        assert!(msg(StitchError::Io("disk".into())).contains("Stitching failed"));
+    }
+
+    #[test]
+    fn capture_stitch_undo_reset() {
+        let mut st = BoardScanState::new();
+        assert!(!st.both_ready());
+        let tiles = synthetic_tiles();
+        let mut last_canvas = (0, 0);
+        for (i, frame) in tiles.iter().enumerate() {
+            let p = st
+                .capture_tile(frame)
+                .unwrap_or_else(|e| panic!("tile {i} failed: {e}"));
+            assert_eq!(p.index, i);
+            assert_eq!(st.tile_count(BoardSide::Front), i + 1);
+            assert!(st.side(BoardSide::Front).last_error.is_none());
+            let canvas = st.side(BoardSide::Front).session.canvas_size();
+            assert!(
+                canvas.0 >= last_canvas.0 && canvas.1 >= last_canvas.1,
+                "canvas should grow: {canvas:?} vs {last_canvas:?}"
+            );
+            last_canvas = canvas;
+        }
+        // Overlap reported for later tiles is plausible (some real overlap).
+        let last = st.side(BoardSide::Front).last_placement.clone().unwrap();
+        assert!(last.confidence > 0.3, "confidence {}", last.confidence);
+
+        // Preview is built on demand and cached.
+        st.ensure_preview();
+        let side = st.side(BoardSide::Front);
+        let pv = side.preview.as_ref().expect("preview built");
+        assert!(pv.width.max(pv.height) <= PANEL_PREVIEW_MAX_DIM);
+        let version = side.preview_version;
+        st.ensure_preview();
+        assert_eq!(st.side(BoardSide::Front).preview_version, version);
+
+        // Full composite grows with the tile count.
+        let composite = st.composite(BoardSide::Front).unwrap();
+        assert!(composite.width > 1000 && composite.height >= 340);
+        assert!(composite.rgba.chunks_exact(4).any(|px| px[3] == 255));
+
+        // Unrelated tile: rejected with a friendly message, state unchanged.
+        let other_board = om_stitch::synthetic::generate_pcb(480, 340, 0xDEAD_BEEF);
+        let other = frame_from_stitch(&other_board);
+        let before_canvas = st.side(BoardSide::Front).session.canvas_size();
+        let before_placement = st.side(BoardSide::Front).last_placement.clone();
+        let err = st.capture_tile(&other).expect_err("unrelated tile must fail");
+        assert!(!err.is_empty());
+        let side = st.side(BoardSide::Front);
+        assert_eq!(side.tile_count(), 4);
+        assert_eq!(side.session.canvas_size(), before_canvas);
+        assert_eq!(side.last_placement, before_placement);
+        assert_eq!(side.last_error.as_deref(), Some(err.as_str()));
+        assert!(!side.preview_dirty, "failed capture must not dirty the preview");
+        assert!(side.finished_path.is_none());
+
+        // Undo removes the last tile and invalidates the preview.
+        assert!(st.undo_last());
+        let side = st.side(BoardSide::Front);
+        assert_eq!(side.tile_count(), 3);
+        assert_eq!(side.last_placement.as_ref().map(|p| p.index), Some(2));
+        assert!(side.preview_dirty);
+        assert!(side.last_error.is_none());
+        st.ensure_preview();
+        assert!(st.side(BoardSide::Front).preview.is_some());
+
+        // Reset clears the side completely.
+        st.reset_side();
+        st.ensure_preview();
+        let side = st.side(BoardSide::Front);
+        assert_eq!(side.tile_count(), 0);
+        assert!(side.last_placement.is_none());
+        assert!(side.preview.is_none());
+        assert!(side.last_error.is_none());
+        assert!(!st.undo_last());
+        assert!(!st.both_ready());
+    }
+
+    #[test]
+    fn first_tile_is_always_accepted_and_bad_frames_are_rejected() {
+        let mut st = BoardScanState::new();
+        let p = st
+            .capture_tile(&flat_frame(480, 340, 128))
+            .expect("first tile is identity");
+        assert_eq!(p.index, 0);
+        assert!(p.method == om_stitch::AlignmentMethod::Identity);
+
+        // Flat frame for the second tile has no features -> friendly error.
+        let err = st.capture_tile(&flat_frame(480, 340, 128)).unwrap_err();
+        assert!(err.contains("texture") || err.contains("No overlap"), "{err}");
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+
+        // Non-RGBA8 frames are rejected without touching the session.
+        let mut bad = flat_frame(480, 340, 128);
+        bad.format = PixelFormat::Mjpeg;
+        let err = st.capture_tile(&bad).unwrap_err();
+        assert!(err.contains("can't be used as a tile"), "{err}");
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+
+        // Wrong buffer length is rejected too.
+        let mut short = flat_frame(480, 340, 128);
+        short.data = Bytes::from(vec![0u8; 16]);
+        assert!(st.capture_tile(&short).is_err());
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+    }
+
+    #[test]
+    fn sides_are_independent_and_both_ready_tracks_them() {
+        let mut st = BoardScanState::new();
+        let tiles = synthetic_tiles();
+        st.capture_tile(&tiles[0]).unwrap();
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+        assert_eq!(st.tile_count(BoardSide::Back), 0);
+        assert!(!st.both_ready());
+        st.set_active_side(BoardSide::Back);
+        assert_eq!(st.active_side, BoardSide::Back);
+        st.capture_tile(&tiles[1]).unwrap();
+        assert_eq!(st.tile_count(BoardSide::Back), 1);
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+        assert!(st.both_ready());
+        // Resetting the back leaves the front untouched.
+        st.reset_side();
+        assert_eq!(st.tile_count(BoardSide::Back), 0);
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+        assert!(!st.both_ready());
+    }
+
+    #[test]
+    fn live_overlap_estimate_tracks_shift() {
+        // Tile covering board x 300..900, y 250..650 (640×400).
+        let board = om_stitch::synthetic::generate_pcb(1600, 900, 0x51A7);
+        let mut st = BoardScanState::new();
+        let first = om_stitch::synthetic::crop_tile(&board, 300.0, 450.0, 600, 400, 0.0, 1.0, 1.0);
+        st.capture_tile(&frame_from_stitch(&first)).unwrap();
+
+        // Live view shifted right by 360 px of the 600 px tile (60% step ->
+        // 40% overlap of the 600 px width, 100% in height).
+        let shifted = om_stitch::synthetic::crop_tile(&board, 660.0, 450.0, 600, 400, 0.0, 1.0, 1.0);
+        st.overlap_estimate(&frame_from_stitch(&shifted));
+        let est = st.overlap_estimate.clone().expect("estimate for shifted view");
+        assert!(
+            (est.overlap_fraction - 0.4).abs() < 0.08,
+            "overlap {} hint {}",
+            est.overlap_fraction,
+            est.hint
+        );
+        assert!(est.ready, "hint: {}", est.hint);
+        assert!(est.hint.contains("ready"));
+
+        // No overlap: far away area -> hint not ready (or no estimate at all).
+        let far = om_stitch::synthetic::crop_tile(&board, 1400.0, 700.0, 600, 400, 0.0, 1.0, 1.0);
+        st.overlap_estimate(&frame_from_stitch(&far));
+        match &st.overlap_estimate {
+            Some(e) => {
+                assert!(!e.ready, "far view must not be ready: {:?}", e);
+                assert!(e.overlap_fraction < OVERLAP_MIN_FRACTION);
+            }
+            None => {} // low correlation -> gracefully no estimate
+        }
+
+        // Throttle: an immediate second call inside the interval keeps the value.
+        let mut st2 = BoardScanState::new();
+        st2.mode_active = true;
+        st2.capture_tile(&frame_from_stitch(&first)).unwrap();
+        st2.maybe_update_overlap(&frame_from_stitch(&shifted), 10.0);
+        let first_est = st2.overlap_estimate.clone();
+        assert!(first_est.is_some());
+        st2.maybe_update_overlap(&frame_from_stitch(&far), 10.1);
+        assert_eq!(st2.overlap_estimate, first_est, "throttled inside 400 ms");
+        st2.maybe_update_overlap(&frame_from_stitch(&far), 10.5);
+        assert_ne!(st2.overlap_estimate, first_est, "updated after 400 ms");
+
+        // No tiles -> no estimate.
+        let mut empty = BoardScanState::new();
+        empty.mode_active = true;
+        empty.overlap_estimate(&frame_from_stitch(&shifted));
+        assert!(empty.overlap_estimate.is_none());
+    }
+
+    #[test]
+    fn auto_capture_waits_for_movement_and_stability() {
+        let board = om_stitch::synthetic::generate_pcb(1400, 800, 0xA170);
+        let tile_a = om_stitch::synthetic::crop_tile(&board, 300.0, 400.0, 520, 360, 0.0, 1.0, 1.0);
+        let tile_b = om_stitch::synthetic::crop_tile(&board, 520.0, 400.0, 520, 360, 0.0, 1.0, 1.0);
+        let fa = frame_from_stitch(&tile_a);
+        let fb = frame_from_stitch(&tile_b);
+
+        let mut st = BoardScanState::new();
+        st.enter_mode();
+        // Disabled: nothing happens.
+        assert!(st.auto_tick(&fa, 0.0).is_none());
+        st.auto_capture = true;
+        // First tile: scene steady for < 0.8 s -> nothing yet.
+        assert!(st.auto_tick(&fa, 0.0).is_none());
+        assert!(st.auto_tick(&fa, 0.4).is_none());
+        // Steady for 0.8 s -> fires.
+        let res = st.auto_tick(&fa, 0.9).expect("first auto capture");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(st.tile_count(BoardSide::Front), 1);
+        // Same scene again: unchanged vs the accepted tile -> no capture.
+        assert!(st.auto_tick(&fa, 1.5).is_none());
+        assert!(st.auto_tick(&fa, 2.5).is_none());
+        // Move to the next overlapping area; the first moved frame resets the
+        // steady timer, then it must stay steady for 0.8 s.
+        assert!(st.auto_tick(&fb, 3.0).is_none());
+        assert!(st.auto_tick(&fb, 3.4).is_none());
+        assert!(st.auto_tick(&fb, 3.9).is_none(), "only 0.5 s steady");
+        let res = st.auto_tick(&fb, 4.3).expect("second auto capture");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(st.tile_count(BoardSide::Front), 2);
+
+        // A rejected scene is not retried until the picture changes.
+        let other = frame_from_stitch(&om_stitch::synthetic::generate_pcb(520, 360, 0xBAD));
+        assert!(st.auto_tick(&other, 5.0).is_none());
+        assert!(st.auto_tick(&other, 5.4).is_none());
+        assert!(st.auto_tick(&other, 5.9).is_none());
+        let res = st.auto_tick(&other, 6.4).expect("first attempt on new scene");
+        assert!(res.is_err());
+        // Still the same rejected scene -> no repeated attempts.
+        assert!(st.auto_tick(&other, 7.8).is_none());
+        assert!(st.auto_tick(&other, 9.2).is_none());
+        assert_eq!(st.tile_count(BoardSide::Front), 2);
+    }
+
+    #[test]
+    fn preview_transform_maps_full_res_points_to_preview_space() {
+        let t = MirrorTransform::from_params(17.0, 1.04, (310.0, -40.0), true);
+        let full_f = (2000u32, 1400u32);
+        let full_b = (2300u32, 1800u32);
+        let pf = fit_dims(full_f.0, full_f.1, 1000);
+        let pb = fit_dims(full_b.0, full_b.1, 1000);
+        let tp = preview_transform(&t, full_f, pf, full_b, pb).unwrap();
+        // A back point maps to a front point; scaling both by the preview
+        // factors must agree with applying the preview transform.
+        let bp = [1234.0, 567.0];
+        let fp = t.apply(bp);
+        let expect = [
+            fp[0] * pf.0 as f64 / full_f.0 as f64,
+            fp[1] * pf.1 as f64 / full_f.1 as f64,
+        ];
+        let bp_p = [
+            bp[0] * pb.0 as f64 / full_b.0 as f64,
+            bp[1] * pb.1 as f64 / full_b.1 as f64,
+        ];
+        let got = tp.apply(bp_p);
+        assert!((got[0] - expect[0]).abs() < 1e-6, "{got:?} vs {expect:?}");
+        assert!((got[1] - expect[1]).abs() < 1e-6, "{got:?} vs {expect:?}");
+        assert!(tp.mirrored);
+    }
+
+    /// Ground-truth hole pairs `(back, front)` from the synthetic generator.
+    fn hole_probe(pair: &om_align::synth::SynthPair) -> Vec<([f64; 2], [f64; 2])> {
+        pair.back_holes
+            .iter()
+            .zip(pair.front_holes.iter())
+            .map(|(b, f)| (b.position, f.position))
+            .collect()
+    }
+
+    fn small_synth() -> om_align::synth::SynthPair {
+        let spec = SynthSpec {
+            front_size: (1200, 860),
+            back_size: (1360, 1040),
+            board_margin: 120,
+            corner_radius: 40.0,
+            hole_count: 12,
+            rotation_deg: 23.0,
+            scale: 1.02,
+            ..SynthSpec::default()
+        };
+        generate(&spec)
+    }
+
+    #[test]
+    fn two_sided_auto_manual_nudge_and_exports() {
+        let pair = small_synth();
+        let truth = pair.ground_truth.clone();
+        let front = AlignImage::from_rgba(pair.front.width, pair.front.height, pair.front.rgba.clone()).unwrap();
+        let back = AlignImage::from_rgba(pair.back.width, pair.back.height, pair.back.rgba.clone()).unwrap();
+        let (fw, fh) = (front.width, front.height);
+        let (bw, bh) = (back.width, back.height);
+
+        let mut two = TwoSidedState::default();
+        two.prepare(front.clone(), back.clone(), 7, 9);
+        assert!(two.matches_sources(7, 9));
+        assert!(!two.matches_sources(8, 9));
+        // Initial guess: mirrored identity about the front centre.
+        let t0 = two.transform.clone().unwrap();
+        assert!(t0.mirrored && t0.rotation_deg == 0.0);
+        assert!(!two.manual.front_holes.is_empty(), "holes detected on front");
+        assert!(two.status_line().contains("not aligned"));
+
+        // Auto (combined shape + holes) finds the ground truth.
+        let res = two.auto_align(AlignMethod::Auto).expect("auto align");
+        assert!(res.confidence > 0.8, "confidence {}", res.confidence);
+        let fitted = two.transform.clone().unwrap();
+        assert!(fitted.mirrored);
+        assert!(
+            (fitted.rotation_deg - truth.rotation_deg).abs() < 2.0,
+            "rotation {} vs truth {}",
+            fitted.rotation_deg,
+            truth.rotation_deg
+        );
+        assert!((fitted.scale - truth.scale).abs() < 0.05);
+        // Ground-truth hole centres map onto each other under the fit.
+        let probe = hole_probe(&pair);
+        for (b, f) in &probe {
+            let q = fitted.apply(*b);
+            let err = ((q[0] - f[0]).powi(2) + (q[1] - f[1]).powi(2)).sqrt();
+            assert!(err < 12.0, "hole mapping error {err:.1} px");
+        }
+        let summary = two.summary.clone().unwrap();
+        assert!(summary.confidence > 0.8);
+        assert!(summary.line().contains("conf"));
+        assert!(two.status_line().contains("aligned"));
+        assert!(two.status_error.is_none());
+
+        // Preview is downscaled and cached.
+        two.ensure_preview().unwrap();
+        let pv = two.cached_preview().unwrap().clone();
+        assert_eq!(pv.width, fit_dims(fw, fh, ALIGN_PREVIEW_MAX_DIM).0);
+        assert_eq!(pv.height, fit_dims(fw, fh, ALIGN_PREVIEW_MAX_DIM).1);
+        assert!(pv.width <= ALIGN_PREVIEW_MAX_DIM && pv.height <= ALIGN_PREVIEW_MAX_DIM);
+        assert!(two.preview_is_current());
+        let key = two.preview_key().unwrap();
+        // Opacity changes invalidate the cached preview.
+        two.set_opacity(0.9);
+        assert_ne!(two.preview_key().unwrap(), key);
+        assert!(!two.preview_is_current());
+        two.ensure_preview().unwrap();
+        assert!(two.preview_is_current());
+        two.set_opacity(0.5);
+
+        // Nudges change the transform sensibly.
+        let before = two.transform.clone().unwrap();
+        two.nudge_rotate(1.0);
+        let rotated = two.transform.clone().unwrap();
+        let c = [fw as f64 * 0.5, fh as f64 * 0.5];
+        let p = [321.0, 432.0];
+        let bp = before.apply(p);
+        let rp = rotated.apply(p);
+        let d = ((rp[0] - bp[0]).powi(2) + (rp[1] - bp[1]).powi(2)).sqrt();
+        let radius = ((bp[0] - c[0]).powi(2) + (bp[1] - c[1]).powi(2)).sqrt();
+        assert!((d - radius * 1.0_f64.to_radians()).abs() < 1e-3, "d={d} r={radius}");
+        // The centre stays fixed.
+        let cc = rotated.apply(before.invert().unwrap().apply(c));
+        assert!((cc[0] - c[0]).abs() < 1e-6 && (cc[1] - c[1]).abs() < 1e-6);
+        assert!(two.adjusted);
+
+        two.nudge(-1.0, false);
+        let back_to = two.transform.clone().unwrap();
+        assert!((back_to.rotation_deg - before.rotation_deg).abs() < 1e-6);
+
+        two.nudge(0.0, true);
+        let flipped = two.transform.clone().unwrap();
+        assert_ne!(flipped.mirrored, before.mirrored);
+        // Flipping twice is the identity.
+        two.flip_h();
+        let twice = two.transform.clone().unwrap();
+        for row in 0..2 {
+            for col in 0..3 {
+                assert!((twice.matrix[row][col] - before.matrix[row][col]).abs() < 1e-6);
+            }
+        }
+        two.reset_transform();
+        assert!(two.summary.is_none());
+        assert_eq!(two.transform.clone().unwrap().rotation_deg, 0.0);
+        assert!(!two.adjusted);
+
+        // Manual alignment from ground-truth-corresponding hole pairs.
+        let n = probe.len().min(3);
+        for (b, f) in probe.iter().take(n) {
+            assert!(!two.manual.click_front(*f), "front click is pending");
+            assert!(two.manual.click_back(*b), "back click completes the pair");
+        }
+        assert_eq!(two.manual.pair_count(), n);
+        assert!(two.manual.ready());
+        let mres = two.apply_manual().expect("manual align");
+        assert!(mres.confidence > 0.95, "manual confidence {}", mres.confidence);
+        assert_eq!(two.summary.as_ref().unwrap().method, "Manual");
+        let mfit = two.transform.clone().unwrap();
+        let q = mfit.apply(probe[0].0);
+        assert!((q[0] - probe[0].1[0]).abs() < 1e-3 && (q[1] - probe[0].1[1]).abs() < 1e-3);
+
+        // Pending flow: back-first click then front click; undo / clear.
+        two.manual.clear_pairs();
+        assert!(!two.manual.click_back([10.0, 20.0]));
+        assert!(two.manual.has_pending());
+        assert!(!two.manual.ready());
+        assert!(two.manual.click_front([30.0, 40.0]));
+        assert_eq!(two.manual.pairs(), vec![ManualPair { front: [30.0, 40.0], back: [10.0, 20.0] }]);
+        assert!(two.manual.undo_pair());
+        assert_eq!(two.manual.pair_count(), 0);
+
+        // Applying with too few / degenerate pairs surfaces an error.
+        two.manual.click_front([100.0, 100.0]);
+        two.manual.click_back([100.0, 100.0]);
+        two.manual.click_front([100.0, 100.0]);
+        two.manual.click_back([100.0, 100.0]);
+        let err = two.apply_manual().unwrap_err();
+        assert!(err.contains("coincident") || err.contains("collinear"), "{err}");
+        assert!(two.manual.error.is_some());
+        assert!(two.status_error.is_some());
+
+        // Snap helper: near hole snaps, far point stays.
+        let holes = vec![
+            DetectedHole {
+                position: [50.0, 60.0],
+                radius: 5.0,
+                kind: om_align::HoleKind::Via,
+                confidence: 0.9,
+            },
+            DetectedHole {
+                position: [200.0, 60.0],
+                radius: 5.0,
+                kind: om_align::HoleKind::Via,
+                confidence: 0.9,
+            },
+        ];
+        assert_eq!(ManualPickState::snap_hole(&holes, [54.0, 63.0], 10.0), [50.0, 60.0]);
+        assert_eq!(ManualPickState::snap_hole(&holes, [54.0, 63.0], 3.0), [54.0, 63.0]);
+
+        // Exports write readable PNG / JSON files with unique names.
+        let dir = std::env::temp_dir().join(format!(
+            "om-board-export-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        two.set_opacity(0.5);
+        let overlay_path = two.export_overlay(&dir, "testslug").unwrap();
+        assert_eq!(overlay_path.file_name().unwrap(), "board_overlay_testslug.png");
+        let decoded = image::open(&overlay_path).expect("overlay PNG readable").to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (fw, fh));
+        // Second export does not overwrite the first.
+        let overlay_path2 = two.export_overlay(&dir, "testslug").unwrap();
+        assert_ne!(overlay_path, overlay_path2);
+        assert!(overlay_path.exists() && overlay_path2.exists());
+
+        let aligned_path = two.export_aligned_back(&dir, "testslug").unwrap();
+        assert_eq!(aligned_path.file_name().unwrap(), "board_back_aligned_testslug.png");
+        let decoded = image::open(&aligned_path).expect("aligned back readable").to_rgba8();
+        assert_eq!((decoded.width(), decoded.height()), (fw, fh));
+        assert!(decoded.pixels().any(|p| p.0[3] == 255), "aligned back covers the board");
+        assert!(decoded.pixels().any(|p| p.0[3] == 0), "outside the board is transparent");
+
+        let json_path = two.save_alignment_json(&dir, "testslug").unwrap();
+        let text = std::fs::read_to_string(&json_path).unwrap();
+        let parsed: SavedAlignment = serde_json::from_str(&text).expect("valid alignment JSON");
+        assert_eq!(parsed.front_size, [fw, fh]);
+        assert_eq!(parsed.back_size, [bw, bh]);
+        assert_eq!(parsed.summary.method, "Manual");
+        assert!(parsed.transform.mirrored);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn align_error_mapping_is_actionable() {
+        assert!(friendly_align_error(&AlignError::MaskNotFound).contains("Manual pick"));
+        assert!(friendly_align_error(&AlignError::NotEnoughFeatures).contains("Manual pick"));
+        assert!(friendly_align_error(&AlignError::LowConfidence { best: Some(0.2) }).contains("0.2"));
+        assert!(friendly_align_error(&AlignError::ImageTooSmall).contains("too small"));
+        assert!(friendly_align_error(&AlignError::DegeneratePoints).contains("collinear"));
+        assert!(friendly_align_error(&AlignError::SingularTransform).contains("singular"));
+        assert!(friendly_align_error(&AlignError::InvalidInput("x".into())).contains("x"));
+    }
+
+    #[test]
+    fn side_export_and_unique_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "om-board-side-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut st = BoardScanState::new();
+        let tiles = synthetic_tiles();
+        st.capture_tile(&tiles[0]).unwrap();
+        st.capture_tile(&tiles[1]).unwrap();
+        let p1 = st.finish_side(BoardSide::Front, &dir, "20260102_030405").unwrap();
+        assert_eq!(p1.file_name().unwrap(), "board_front_20260102_030405.png");
+        assert!(st.side(BoardSide::Front).finished_path.is_some());
+        let img = image::open(&p1).expect("side PNG readable").to_rgba8();
+        let (cw, ch) = st.side(BoardSide::Front).session.canvas_size();
+        assert_eq!((img.width(), img.height()), (cw, ch));
+
+        // Finishing again with the same slug uses a fresh name.
+        let p2 = st.finish_side(BoardSide::Front, &dir, "20260102_030405").unwrap();
+        assert_ne!(p1, p2);
+        // Capturing another tile clears the finished marker.
+        st.capture_tile(&tiles[2]).unwrap();
+        assert!(st.side(BoardSide::Front).finished_path.is_none());
+
+        // Empty side cannot be finished.
+        assert!(st.finish_side(BoardSide::Back, &dir, "x").is_err());
+
+        // downscale_rgba keeps aspect and fits the limit.
+        let small = downscale_rgba(&AlignImage::filled(400, 200, [10, 20, 30, 255]).unwrap(), 100);
+        assert_eq!((small.width, small.height), (100, 50));
+        assert_eq!(small.rgba[0..4], [10, 20, 30, 255]);
+        // fit_dims edge cases.
+        assert_eq!(fit_dims(0, 0, 100), (1, 1));
+        assert_eq!(fit_dims(50, 40, 100), (50, 40));
+        assert_eq!(fit_dims(200, 100, 100), (100, 50));
+        assert_eq!(fit_dims(100, 300, 150), (50, 150));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

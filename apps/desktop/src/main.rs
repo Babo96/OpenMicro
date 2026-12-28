@@ -11,10 +11,14 @@
 //! - [`marking`]: marking/measurement state, screen↔image transform, pure helpers
 //! - [`marking_canvas`]: canvas marking/caliper interaction, overlay painting, inline labels
 //! - [`calibration_ui`]: non-modal calibration window
+//! - [`board_scan`]: Board Scan tile-stitching + two-sided alignment state (UI-independent)
+//! - [`board_scan_ui`]: Board Scan panel and the two-sided alignment window
 //! - [`dock`]: bottom dock (Measurements, Markings, Layers, History, Processing, Histogram)
 //! - [`widgets`] / [`icons`]: shared custom widgets and vector icons
 
 mod app;
+mod board_scan;
+mod board_scan_ui;
 mod calibration_ui;
 mod camera_view;
 mod controls_panel;

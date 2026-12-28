@@ -383,7 +383,7 @@ impl OpenMicroApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                        let hint = "Space Freeze · F8 Snap · F9 Record · M Caliper · N Callout · C Calibrate · Tab Hide UI";
+                        let hint = "Space Freeze · F7 Board Scan · F8 Snap · F9 Record · M Caliper · N Callout · C Calibrate · Tab Hide UI";
                         ui.label(RichText::new(hint).size(10.5).color(p.text_faint));
                         status_sep(ui, &p);
 
