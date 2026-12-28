@@ -11,6 +11,7 @@ members = [
     "crates/om-record",
     "crates/om-encode",
     "crates/om-session",
+    "crates/om-stitch",
     "apps/desktop",
 ]
 
@@ -64,6 +65,7 @@ om-measure = { path = "crates/om-measure" }
 om-record = { path = "crates/om-record" }
 om-encode = { path = "crates/om-encode" }
 om-session = { path = "crates/om-session" }
+om-stitch = { path = "crates/om-stitch" }
 
 [profile.dev]
 opt-level = 1
