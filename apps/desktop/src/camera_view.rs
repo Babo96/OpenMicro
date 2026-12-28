@@ -335,6 +335,50 @@ impl OpenMicroApp {
             );
         }
 
+        if self.board_scan.mode_active {
+            let side = self.board_scan.active_side;
+            let n = self.board_scan.tile_count(side);
+            let text = format!(
+                "BOARD SCAN · {} · {} tile{}",
+                side.label().to_uppercase(),
+                n,
+                if n == 1 { "" } else { "s" }
+            );
+            let w = painter
+                .layout_no_wrap(
+                    text.clone(),
+                    FontId::new(11.5, FontFamily::Proportional),
+                    ACCENT,
+                )
+                .size()
+                .x
+                + 17.0
+                + 22.0;
+            let cx = rect.left() + 14.0 + w * 0.5;
+            paint_badge(
+                &painter,
+                pos2(cx, rect.top() + 24.0),
+                &text,
+                ACCENT,
+                alpha(CHIP_BG, 238),
+                Some(alpha(ACCENT, 140)),
+                Some(Icon::Layers),
+                false,
+            );
+            if n > 0 && self.time - self.board_capture_flash < 1.2 {
+                paint_badge(
+                    &painter,
+                    pos2(cx, rect.top() + 54.0),
+                    &format!("Tile {n} captured"),
+                    overlay::SUCCESS,
+                    alpha(CHIP_BG, 238),
+                    Some(alpha(overlay::SUCCESS, 150)),
+                    Some(Icon::Check),
+                    false,
+                );
+            }
+        }
+
         if self.workspace == Workspace::Analysis {
             paint_badge(
                 &painter,

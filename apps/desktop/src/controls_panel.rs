@@ -95,6 +95,8 @@ impl OpenMicroApp {
         let p = self.palette();
         let title = if self.workspace == Workspace::Analysis {
             "Library"
+        } else if self.rail_tab == RailTab::Capture && self.board_scan.mode_active {
+            "Board Scan"
         } else {
             self.rail_tab.title()
         };
@@ -146,6 +148,9 @@ impl OpenMicroApp {
                                     self.ui_library_placeholder(ui);
                                 } else {
                                     match self.rail_tab {
+                                        RailTab::Capture if self.board_scan.mode_active => {
+                                            self.ui_board_scan_panel(ui)
+                                        }
                                         RailTab::Capture => self.ui_capture_panel(ui),
                                         RailTab::Library => self.ui_library_placeholder(ui),
                                         RailTab::Layers => self.ui_layers_placeholder(ui),
@@ -336,6 +341,35 @@ impl OpenMicroApp {
         theme::section_label(ui, &p, "Focus helper");
         ui.add_space(2.0);
         self.ui_focus_helper(ui);
+
+        // ---- Board Scan (tile stitching + two-sided alignment) -------------
+        ui.add_space(12.0);
+        theme::section_label(ui, &p, "Board Scan");
+        ui.add_space(2.0);
+        theme::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new("Pan across a board and capture overlapping tiles — stitched into one panorama, then align Front ↔ Back.")
+                    .size(11.0)
+                    .color(p.text_faint),
+            );
+            ui.add_space(6.0);
+            if widgets::action_button(
+                ui,
+                &p,
+                Icon::Layers,
+                "Board Scan",
+                Some("F7"),
+                false,
+                false,
+                true,
+                ui.available_width(),
+            )
+            .clicked()
+            {
+                self.toggle_board_scan();
+            }
+        });
 
         // ---- Recording (om-encode: hardware-first MP4) ---------------------
         ui.add_space(12.0);
@@ -1472,6 +1506,7 @@ impl OpenMicroApp {
             ui.set_width(ui.available_width());
             for (key, action) in [
                 ("Space", "Freeze / unfreeze"),
+                ("F7", "Board Scan: capture tile (enters mode)"),
                 ("F8", "Snap PNG"),
                 ("F9", "Record / stop (MP4, HW-first)"),
                 ("F / 1", "Fit / 100%"),
