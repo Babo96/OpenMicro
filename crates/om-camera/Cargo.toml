@@ -9,3 +9,12 @@ bytes.workspace = true
 crossbeam-channel.workspace = true
 tracing.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { workspace = true, features = ["exception"] }
+objc2-foundation.workspace = true
+objc2-av-foundation = { workspace = true, features = ["objc2-core-media"] }
+objc2-core-media.workspace = true
+objc2-core-video.workspace = true
+block2.workspace = true
+dispatch2.workspace = true

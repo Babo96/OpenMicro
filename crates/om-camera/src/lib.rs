@@ -7,3 +7,9 @@
 pub mod fake;
 
 pub use fake::FakeBackend;
+
+#[cfg(target_os = "macos")]
+pub mod macos;
+
+#[cfg(target_os = "macos")]
+pub use macos::{MacOsBackend, MacOsDevice};
