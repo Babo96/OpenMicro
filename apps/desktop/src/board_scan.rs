@@ -875,6 +875,10 @@ pub struct ManualPickState {
     /// Back point clicked first and waiting for its front counterpart.
     pub pending_back: Option<[f64; 2]>,
     pub error: Option<String>,
+    /// Zoom / pan of the raw Front pane (manual pick mode).
+    pub front_view: PaneView,
+    /// Zoom / pan of the raw Back pane (manual pick mode, independent).
+    pub back_view: PaneView,
 }
 
 impl ManualPickState {
@@ -980,6 +984,228 @@ impl ManualPickState {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Manual-pane view transform (zoom / pan of the raw Front / Back panes)
+// ---------------------------------------------------------------------------
+
+/// Maximum zoom of a manual-pick pane relative to its fit scale.
+pub const PANE_MAX_ZOOM: f32 = 16.0;
+/// Inset (logical px) between the pane edge and the fitted image.
+pub const PANE_PAD: f32 = 6.0;
+/// Pointer travel (logical px) above which a press counts as a pan, not a pick.
+pub const PANE_CLICK_SLOP_PX: f32 = 4.0;
+
+/// Zoom + pan of one raw manual-pick pane. `zoom_rel` is relative to the fit
+/// scale (1.0 = fit, clamped to `1.0..=PANE_MAX_ZOOM`); `pan` is the offset of
+/// the image centre from the pane centre in logical points. Image-space pair
+/// coordinates are never affected — this only changes how the pane is drawn and
+/// how clicks are mapped back to full-resolution coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneView {
+    pub zoom_rel: f32,
+    pub pan: [f32; 2],
+    /// When true the view follows the fit (zoom 1×, pan 0) and ignores the
+    /// stored zoom/pan until the user zooms or pans again.
+    pub fit: bool,
+}
+
+impl Default for PaneView {
+    fn default() -> Self {
+        Self {
+            zoom_rel: 1.0,
+            pan: [0.0, 0.0],
+            fit: true,
+        }
+    }
+}
+
+impl PaneView {
+    /// Fit the whole image in the pane (zoom 1×, centred).
+    pub fn fit() -> Self {
+        Self::default()
+    }
+
+    /// Reset to fit in place.
+    pub fn reset_fit(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Effective zoom (1× while in fit mode).
+    pub fn effective_zoom(&self) -> f32 {
+        if self.fit {
+            1.0
+        } else {
+            pane_clamp_zoom(self.zoom_rel)
+        }
+    }
+
+    /// Effective pan (zero while in fit mode), clamped to the pane.
+    pub fn effective_pan(&self, img_w: u32, img_h: u32, fit_scale: f32) -> [f32; 2] {
+        if self.fit {
+            [0.0, 0.0]
+        } else {
+            pane_clamp_pan(
+                img_w,
+                img_h,
+                fit_scale,
+                pane_clamp_zoom(self.zoom_rel),
+                self.pan,
+            )
+        }
+    }
+}
+
+/// Screen-space placement of a pane image: `screen = origin + image_px * scale`,
+/// where `scale` is logical points per full-resolution image pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaneTransform {
+    pub origin: [f32; 2],
+    pub scale: f32,
+}
+
+/// Clamp a zoom factor relative to fit into `1.0..=PANE_MAX_ZOOM`.
+pub fn pane_clamp_zoom(zoom_rel: f32) -> f32 {
+    if zoom_rel.is_finite() {
+        zoom_rel.clamp(1.0, PANE_MAX_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+/// Logical points per full-resolution image pixel at fit scale inside `area_w ×
+/// area_h` (pane size in logical points), leaving [`PANE_PAD`] on each side.
+pub fn pane_fit_scale(area_w: f32, area_h: f32, img_w: u32, img_h: u32) -> f32 {
+    let aw = (area_w - 2.0 * PANE_PAD).max(1.0);
+    let ah = (area_h - 2.0 * PANE_PAD).max(1.0);
+    (aw / img_w.max(1) as f32)
+        .min(ah / img_h.max(1) as f32)
+        .max(1e-4)
+}
+
+/// Clamp `pan` so the zoomed image still covers its fitted footprint: the image
+/// can never be dragged out of the pane. At fit zoom the pan is always zero.
+pub fn pane_clamp_pan(
+    img_w: u32,
+    img_h: u32,
+    fit_scale: f32,
+    zoom_rel: f32,
+    pan: [f32; 2],
+) -> [f32; 2] {
+    let z = pane_clamp_zoom(zoom_rel);
+    let iw = img_w.max(1) as f32;
+    let ih = img_h.max(1) as f32;
+    // Half of the extra size the image gains when zooming from fit to `z`.
+    let max_x = (iw * fit_scale * (z - 1.0) * 0.5).max(0.0);
+    let max_y = (ih * fit_scale * (z - 1.0) * 0.5).max(0.0);
+    [pan[0].clamp(-max_x, max_x), pan[1].clamp(-max_y, max_y)]
+}
+
+/// Resolve the screen placement of the image for the pane `area` (`[x, y, w,
+/// h]` in logical points), image dimensions and view.
+pub fn pane_transform(area: [f32; 4], img_w: u32, img_h: u32, view: &PaneView) -> PaneTransform {
+    let fit_scale = pane_fit_scale(area[2], area[3], img_w, img_h);
+    let z = view.effective_zoom();
+    let pan = view.effective_pan(img_w, img_h, fit_scale);
+    let scale = fit_scale * z;
+    let cx = area[0] + area[2] * 0.5 + pan[0];
+    let cy = area[1] + area[3] * 0.5 + pan[1];
+    PaneTransform {
+        origin: [
+            cx - img_w.max(1) as f32 * scale * 0.5,
+            cy - img_h.max(1) as f32 * scale * 0.5,
+        ],
+        scale,
+    }
+}
+
+/// Image pixel (continuous full-resolution coordinates) → pane logical point.
+pub fn pane_image_to_screen(t: &PaneTransform, pt: [f64; 2]) -> [f32; 2] {
+    [
+        t.origin[0] + pt[0] as f32 * t.scale,
+        t.origin[1] + pt[1] as f32 * t.scale,
+    ]
+}
+
+/// Pane logical point → image pixel (continuous full-resolution coordinates).
+/// Inverse of [`pane_image_to_screen`]; no clamping or snapping is applied.
+pub fn pane_screen_to_image(t: &PaneTransform, pos: [f32; 2]) -> [f64; 2] {
+    [
+        ((pos[0] - t.origin[0]) / t.scale) as f64,
+        ((pos[1] - t.origin[1]) / t.scale) as f64,
+    ]
+}
+
+/// Zoom by `zoom_factor` about `cursor` (pane logical point), keeping the image
+/// point under the cursor fixed (unless the pan clamp at the image edge binds).
+pub fn pane_zoom_about(
+    area: [f32; 4],
+    img_w: u32,
+    img_h: u32,
+    view: &PaneView,
+    cursor: [f32; 2],
+    zoom_factor: f32,
+) -> PaneView {
+    let fit_scale = pane_fit_scale(area[2], area[3], img_w, img_h);
+    let cur_z = view.effective_zoom();
+    let cur_pan = view.effective_pan(img_w, img_h, fit_scale);
+    let new_z = pane_clamp_zoom(cur_z * if zoom_factor.is_finite() { zoom_factor } else { 1.0 });
+    let cx = area[0] + area[2] * 0.5;
+    let cy = area[1] + area[3] * 0.5;
+    let ratio = new_z / cur_z;
+    let new_pan = [
+        (cursor[0] - cx) - ((cursor[0] - cx) - cur_pan[0]) * ratio,
+        (cursor[1] - cy) - ((cursor[1] - cy) - cur_pan[1]) * ratio,
+    ];
+    let pan = pane_clamp_pan(img_w, img_h, fit_scale, new_z, new_pan);
+    let fit = new_z <= 1.0 + 1e-6 && pan[0] == 0.0 && pan[1] == 0.0;
+    PaneView {
+        zoom_rel: new_z,
+        pan,
+        fit,
+    }
+}
+
+/// Pan by `delta` (logical points), clamped so the image stays in the pane.
+pub fn pane_pan_by(
+    area: [f32; 4],
+    img_w: u32,
+    img_h: u32,
+    view: &PaneView,
+    delta: [f32; 2],
+) -> PaneView {
+    let fit_scale = pane_fit_scale(area[2], area[3], img_w, img_h);
+    let z = view.effective_zoom();
+    let base = view.effective_pan(img_w, img_h, fit_scale);
+    let pan = pane_clamp_pan(
+        img_w,
+        img_h,
+        fit_scale,
+        z,
+        [base[0] + delta[0], base[1] + delta[1]],
+    );
+    let fit = z <= 1.0 + 1e-6 && pan[0] == 0.0 && pan[1] == 0.0;
+    PaneView {
+        zoom_rel: z,
+        pan,
+        fit,
+    }
+}
+
+/// `true` when a press that started at `press_origin` and was released at
+/// `release` moved less than `slop` logical points → treat it as a pick click
+/// rather than a pan drag.
+pub fn is_pick_click(press_origin: [f32; 2], release: [f32; 2], slop: f32) -> bool {
+    let dx = release[0] - press_origin[0];
+    let dy = release[1] - press_origin[1];
+    (dx * dx + dy * dy).sqrt() <= slop.max(0.0)
+}
+
+/// Pick-snap tolerance in full-resolution image pixels for a pane at `scale`
+/// logical points per image pixel: 12 screen points (zoom makes picking finer).
+pub fn pane_snap_tolerance_img(scale: f32) -> f64 {
+    12.0 / scale.max(1e-4) as f64
+}
+
 /// Cache key for the overlay preview (front/back content, transform, opacity).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PreviewKey {
@@ -1081,6 +1307,8 @@ impl TwoSidedState {
             pending_front: None,
             pending_back: None,
             error: None,
+            front_view: PaneView::default(),
+            back_view: PaneView::default(),
         };
         self.transform = Some(MirrorTransform::identity_mirrored(front.width as f64));
         self.front = Some(front);
@@ -2714,5 +2942,199 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn pane_view_transform_helpers_and_zoom_snap() {
+        use super::{
+            is_pick_click, pane_clamp_zoom, pane_fit_scale, pane_image_to_screen, pane_pan_by,
+            pane_screen_to_image, pane_snap_tolerance_img, pane_transform, pane_zoom_about,
+            PaneView, PANE_CLICK_SLOP_PX, PANE_MAX_ZOOM,
+        };
+        let area = [0.0, 0.0, 600.0, 400.0];
+        let (iw, ih) = (1200u32, 800u32);
+        let fit = PaneView::fit();
+        let fs = pane_fit_scale(area[2], area[3], iw, ih);
+        let expect_fs = ((600.0 - 12.0) / 1200.0_f32).min((400.0 - 12.0) / 800.0);
+        assert!((fs - expect_fs).abs() < 1e-5, "fit scale: {fs} vs {expect_fs}");
+        assert!(
+            (pane_fit_scale(400.0, 300.0, 100, 1000) - (300.0 - 12.0) / 1000.0).abs() < 1e-5,
+            "fit scale limited by height"
+        );
+        let t0 = pane_transform(area, iw, ih, &fit);
+        assert!((t0.scale - fs).abs() < 1e-6);
+        // Fit centres the image in the pane.
+        assert!((t0.origin[0] - (300.0 - 1200.0 * fs * 0.5)).abs() < 1e-3);
+        assert!((t0.origin[1] - (200.0 - 800.0 * fs * 0.5)).abs() < 1e-3);
+
+        // screen <-> image roundtrip.
+        for p in [[0.0, 0.0], [123.25, 77.5], [1200.0, 800.0]] {
+            let sp = pane_image_to_screen(&t0, p);
+            let back = pane_screen_to_image(&t0, sp);
+            assert!(
+                (back[0] - p[0]).abs() < 1e-2 && (back[1] - p[1]).abs() < 1e-2,
+                "roundtrip {p:?} -> {back:?}"
+            );
+        }
+
+        // Zoom about the cursor keeps the image point under the cursor fixed.
+        let cursor = [332.0, 214.0];
+        let before = pane_screen_to_image(&t0, cursor);
+        let v1 = pane_zoom_about(area, iw, ih, &fit, cursor, 2.5);
+        assert!(!v1.fit && (v1.zoom_rel - 2.5).abs() < 1e-5);
+        let t1 = pane_transform(area, iw, ih, &v1);
+        assert!((t1.scale - fs * 2.5).abs() < 1e-4);
+        let after = pane_screen_to_image(&t1, cursor);
+        assert!(
+            (after[0] - before[0]).abs() < 1e-3 && (after[1] - before[1]).abs() < 1e-3,
+            "cursor anchor moved: {before:?} -> {after:?}"
+        );
+        // A second zoom from the already zoomed view also anchors the cursor.
+        let cursor2 = [410.0, 260.0];
+        let before2 = pane_screen_to_image(&t1, cursor2);
+        let v2 = pane_zoom_about(area, iw, ih, &v1, cursor2, 1.6);
+        let t2 = pane_transform(area, iw, ih, &v2);
+        let after2 = pane_screen_to_image(&t2, cursor2);
+        assert!(
+            (after2[0] - before2[0]).abs() < 1e-3 && (after2[1] - before2[1]).abs() < 1e-3,
+            "second zoom anchor moved: {before2:?} -> {after2:?}"
+        );
+
+        // Zoom clamps to [1x (fit), PANE_MAX_ZOOM].
+        assert_eq!(pane_clamp_zoom(0.2), 1.0);
+        assert_eq!(pane_clamp_zoom(99.0), PANE_MAX_ZOOM);
+        assert_eq!(
+            pane_zoom_about(area, iw, ih, &fit, cursor, 1000.0).zoom_rel,
+            PANE_MAX_ZOOM
+        );
+        let v_out = pane_zoom_about(area, iw, ih, &v1, cursor, 0.001);
+        assert_eq!(v_out.zoom_rel, 1.0);
+        assert_eq!(v_out.pan, [0.0, 0.0]);
+        assert!(v_out.fit, "zooming back to 1x returns to fit");
+
+        // Pan at fit zoom does nothing; zoomed pan is applied and clamped.
+        let panned_fit = pane_pan_by(area, iw, ih, &fit, [120.0, -80.0]);
+        assert_eq!(panned_fit.pan, [0.0, 0.0]);
+        let v4 = pane_zoom_about(area, iw, ih, &fit, [300.0, 200.0], 4.0);
+        let moved = pane_pan_by(area, iw, ih, &v4, [-40.0, 25.0]);
+        assert!(
+            (moved.pan[0] + 40.0).abs() < 1e-3 && (moved.pan[1] - 25.0).abs() < 1e-3,
+            "drag delta pans: {:?}",
+            moved.pan
+        );
+        assert!(!moved.fit);
+        let clamped = pane_pan_by(area, iw, ih, &v4, [10_000.0, -10_000.0]);
+        let fit_w = iw as f32 * fs;
+        let fit_h = ih as f32 * fs;
+        assert!(
+            (clamped.pan[0] - fit_w * (4.0 - 1.0) * 0.5).abs() < 1e-2,
+            "pan x clamped: {:?}",
+            clamped.pan
+        );
+        assert!((clamped.pan[1] + fit_h * (4.0 - 1.0) * 0.5).abs() < 1e-2);
+        // The clamped view still covers the fitted image footprint: the image
+        // can never be lost completely.
+        let tc = pane_transform(area, iw, ih, &clamped);
+        let tl = pane_image_to_screen(&tc, [0.0, 0.0]);
+        let br = pane_image_to_screen(&tc, [iw as f64, ih as f64]);
+        let fit_left = 300.0 - fit_w * 0.5;
+        let fit_top = 200.0 - fit_h * 0.5;
+        assert!(tl[0] <= fit_left + 1e-2 && tl[1] <= fit_top + 1e-2);
+        assert!(br[0] >= fit_left + fit_w - 1e-2 && br[1] >= fit_top + fit_h - 1e-2);
+
+        // Click vs drag threshold (~4 px).
+        assert!(is_pick_click(
+            [100.0, 100.0],
+            [102.0, 102.5],
+            PANE_CLICK_SLOP_PX
+        ));
+        assert!(
+            is_pick_click([100.0, 100.0], [104.0, 100.0], PANE_CLICK_SLOP_PX),
+            "exactly at slop still a click"
+        );
+        assert!(!is_pick_click(
+            [100.0, 100.0],
+            [104.5, 100.0],
+            PANE_CLICK_SLOP_PX
+        ));
+        assert!(!is_pick_click(
+            [100.0, 100.0],
+            [95.0, 100.0],
+            PANE_CLICK_SLOP_PX
+        ));
+
+        // Snap tolerance stays ~12 screen px -> shrinks in image pixels when
+        // zoomed, so high zoom picks the right hole precisely.
+        let holes = vec![
+            om_align::DetectedHole {
+                position: [500.0, 400.0],
+                radius: 6.0,
+                kind: om_align::HoleKind::Via,
+                confidence: 1.0,
+            },
+            om_align::DetectedHole {
+                position: [540.0, 400.0],
+                radius: 6.0,
+                kind: om_align::HoleKind::Via,
+                confidence: 1.0,
+            },
+        ];
+        let t_fit = pane_transform(area, iw, ih, &fit);
+        let click_img = [510.0, 400.0];
+        let sp_fit = pane_image_to_screen(&t_fit, click_img);
+        let raw_fit = pane_screen_to_image(&t_fit, [sp_fit[0], sp_fit[1]]);
+        let tol_fit = pane_snap_tolerance_img(t_fit.scale);
+        assert!((tol_fit - 12.0 / fs as f64).abs() < 1e-4);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw_fit, tol_fit),
+            holes[0].position,
+            "at fit, 10 image px from hole A is inside the ~24 px tolerance"
+        );
+        let v8 = pane_zoom_about(area, iw, ih, &fit, [300.0, 200.0], 8.0);
+        let t8 = pane_transform(area, iw, ih, &v8);
+        assert!((t8.scale - fs * 8.0).abs() < 1e-4);
+        let tol8 = pane_snap_tolerance_img(t8.scale);
+        assert!((tol8 - 12.0 / (fs as f64 * 8.0)).abs() < 1e-4);
+        let sp8 = pane_image_to_screen(&t8, click_img);
+        let raw8 = pane_screen_to_image(&t8, [sp8[0], sp8[1]]);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw8, tol8),
+            raw8,
+            "at 8x the same point is outside the ~3 image px tolerance"
+        );
+        // A click 2 image px from hole B (~8 screen px at 8x) snaps to B.
+        let near_b = [538.0, 400.0];
+        let sp_b = pane_image_to_screen(&t8, near_b);
+        let raw_b = pane_screen_to_image(&t8, [sp_b[0], sp_b[1]]);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw_b, tol8),
+            holes[1].position,
+            "zoomed click snaps to the nearby hole"
+        );
+        // A click right on hole A at 8x still snaps to A.
+        let on_a = pane_image_to_screen(&t8, [500.5, 400.0]);
+        let raw_a = pane_screen_to_image(&t8, [on_a[0], on_a[1]]);
+        assert_eq!(
+            ManualPickState::snap_hole(&holes, raw_a, tol8),
+            holes[0].position
+        );
+
+        // Default view is fit; prepare() resets both pane views; zoom/pan
+        // state lives per pane inside ManualPickState.
+        let def = PaneView::default();
+        assert!(def.fit && def.zoom_rel == 1.0 && def.pan == [0.0, 0.0]);
+        let mut two = TwoSidedState::default();
+        two.manual.front_view = v4;
+        two.manual.back_view = v8;
+        two.prepare(
+            AlignImage::filled(40, 40, [10, 20, 30, 255]).unwrap(),
+            AlignImage::filled(40, 40, [40, 50, 60, 255]).unwrap(),
+            1,
+            2,
+        );
+        assert!(
+            two.manual.front_view.fit && two.manual.back_view.fit,
+            "prepare resets pane views to fit"
+        );
     }
 }

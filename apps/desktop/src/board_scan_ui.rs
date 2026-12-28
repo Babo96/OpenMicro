@@ -13,8 +13,10 @@ use om_align::AlignMethod;
 
 use crate::app::{OpenMicroApp, Preset, RailTab, Workspace};
 use crate::board_scan::{
-    align_request_label, boards_dir, downscale_rgba, method_label, utc_slug, BoardSide,
-    ManualPickState, PreviewKey, PANE_TEXTURE_MAX_DIM,
+    align_request_label, boards_dir, downscale_rgba, is_pick_click, method_label,
+    pane_image_to_screen, pane_pan_by, pane_screen_to_image, pane_snap_tolerance_img,
+    pane_transform, pane_zoom_about, utc_slug, BoardSide, ManualPickState, PaneView, PreviewKey,
+    PANE_CLICK_SLOP_PX, PANE_TEXTURE_MAX_DIM,
 };
 use crate::icons::Icon;
 use crate::theme::{self, alpha, overlay, Palette};
@@ -35,6 +37,9 @@ pub struct BoardScanUi {
     two: Option<(PreviewKey, TextureHandle)>,
     front_pane: Option<TexSlot>,
     back_pane: Option<TexSlot>,
+    /// Pointer press origin (logical points) per manual pane (front, back) for
+    /// the "click only when moved < 4 px" pick-vs-pan decision.
+    manual_press: [Option<egui::Pos2>; 2],
 }
 
 impl BoardScanUi {
@@ -194,18 +199,6 @@ fn contain_rect(area: Rect, img_w: u32, img_h: u32) -> Rect {
     let ih = img_h.max(1) as f32;
     let scale = (area.width() / iw).min(area.height() / ih).max(0.0001);
     Rect::from_center_size(area.center(), vec2(iw * scale, ih * scale))
-}
-
-fn img_to_screen(fit: Rect, full_w: u32, full_h: u32, pt: [f64; 2]) -> egui::Pos2 {
-    let x = fit.left() + (pt[0] / full_w.max(1) as f64) as f32 * fit.width();
-    let y = fit.top() + (pt[1] / full_h.max(1) as f64) as f32 * fit.height();
-    pos2(x, y)
-}
-
-fn screen_to_img(pos: egui::Pos2, fit: Rect, full_w: u32, full_h: u32) -> [f64; 2] {
-    let fx = ((pos.x - fit.left()) / fit.width().max(0.001)).clamp(0.0, 1.0) as f64;
-    let fy = ((pos.y - fit.top()) / fit.height().max(0.001)).clamp(0.0, 1.0) as f64;
-    [fx * full_w as f64, fy * full_h as f64]
 }
 
 fn paint_tag(painter: &Painter, pos: egui::Pos2, text: &str, fg: Color32, bg: Color32) {
@@ -1241,6 +1234,11 @@ impl OpenMicroApp {
             if let Some(err) = self.two_sided.manual.error.clone() {
                 ui.label(RichText::new(format!("! {err}")).size(11.0).color(p.warning));
             }
+            ui.label(
+                RichText::new("Scroll: zoom · Drag: pan · Double-click / F: fit · Click pair: front then matching back")
+                    .size(10.5)
+                    .color(p.text_faint),
+            );
         }
 
         // ---- Export + close ------------------------------------------------
@@ -1457,8 +1455,10 @@ impl OpenMicroApp {
         let _ = galley;
     }
 
-    /// Raw front/back pane for manual picking. Returns a clicked (and hole-
-    /// snapped) point in full-resolution composite coordinates.
+    /// Raw front/back pane for manual picking with independent zoom + pan.
+    /// Returns a clicked (and hole-snapped) point in full-resolution composite
+    /// coordinates. Pair / hole coordinates stay in image space; only the pane
+    /// view transform (zoom / pan) is applied for drawing and click mapping.
     fn paint_manual_pane(
         &mut self,
         ui: &mut Ui,
@@ -1467,7 +1467,7 @@ impl OpenMicroApp {
         side: PaneSide,
         size: Vec2,
     ) -> Option<[f64; 2]> {
-        let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(8), p.canvas);
         painter.rect_stroke(
@@ -1478,6 +1478,7 @@ impl OpenMicroApp {
         );
 
         let is_front = side == PaneSide::Front;
+        let pane_idx = if is_front { 0 } else { 1 };
         let gen = self.two_sided.generation;
         // Upload a downscaled texture when the composites changed.
         {
@@ -1512,14 +1513,14 @@ impl OpenMicroApp {
                 }
             }
         }
-        let (full_w, full_h, holes, tex_id) = if is_front {
+        let (full_w, full_h, mut view, tex_id) = if is_front {
             let Some(img) = self.two_sided.front.as_ref() else {
                 return None;
             };
             (
                 img.width,
                 img.height,
-                &self.two_sided.manual.front_holes,
+                self.two_sided.manual.front_view,
                 self.board_scan_ui.front_pane.as_ref().map(|s| s.tex.id()),
             )
         } else {
@@ -1529,33 +1530,192 @@ impl OpenMicroApp {
             (
                 img.width,
                 img.height,
-                &self.two_sided.manual.back_holes,
+                self.two_sided.manual.back_view,
                 self.board_scan_ui.back_pane.as_ref().map(|s| s.tex.id()),
             )
         };
-        let fit = contain_rect(rect.shrink(6.0), full_w, full_h);
+
+        let area = [rect.min.x, rect.min.y, rect.width(), rect.height()];
+        let mut view_changed = false;
+        let mut t = pane_transform(area, full_w, full_h, &view);
+
+        // ---- Wheel: zoom toward the cursor --------------------------------
+        if resp.hovered() {
+            let (scroll, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+            if scroll.abs() > 0.01 {
+                let cursor = pointer.unwrap_or(rect.center());
+                let cursor = [
+                    cursor.x.clamp(rect.left(), rect.right()),
+                    cursor.y.clamp(rect.top(), rect.bottom()),
+                ];
+                let factor = (scroll * 0.0022).exp();
+                let next = pane_zoom_about(area, full_w, full_h, &view, cursor, factor);
+                if next != view {
+                    view = next;
+                    view_changed = true;
+                    t = pane_transform(area, full_w, full_h, &view);
+                }
+            }
+        }
+        // ---- Primary drag: pan --------------------------------------------
+        if resp.dragged_by(egui::PointerButton::Primary) {
+            let d = resp.drag_delta();
+            if d != Vec2::ZERO {
+                let next = pane_pan_by(area, full_w, full_h, &view, [d.x, d.y]);
+                if next != view {
+                    view = next;
+                    view_changed = true;
+                    t = pane_transform(area, full_w, full_h, &view);
+                }
+            }
+        }
+        // ---- Double-click or F while hovering: fit ------------------------
+        let key_f = ui.input(|i| i.key_pressed(egui::Key::F));
+        if resp.double_clicked() || (resp.hovered() && key_f) {
+            let next = PaneView::fit();
+            if next != view {
+                view = next;
+                view_changed = true;
+                t = pane_transform(area, full_w, full_h, &view);
+            }
+        }
+
+        // ---- Zoom controls (bottom-right of the pane) ---------------------
+        let ctl_h = 22.0;
+        let ctl_y = rect.bottom() - 8.0 - ctl_h;
+        let ctl_right = rect.right() - 8.0;
+        let fit_ctl = Rect::from_min_size(pos2(ctl_right - 32.0, ctl_y), vec2(32.0, ctl_h));
+        let plus_ctl = Rect::from_min_size(pos2(fit_ctl.left() - 4.0 - 22.0, ctl_y), vec2(22.0, ctl_h));
+        let pct_ctl =
+            Rect::from_min_size(pos2(plus_ctl.left() - 4.0 - 50.0, ctl_y), vec2(50.0, ctl_h));
+        let minus_ctl =
+            Rect::from_min_size(pos2(pct_ctl.left() - 4.0 - 22.0, ctl_y), vec2(22.0, ctl_h));
+        let minus_resp = ui.interact(
+            minus_ctl,
+            ui.scope_id().with(("om_pane_zoom_out", pane_idx)),
+            Sense::click(),
+        );
+        let plus_resp = ui.interact(
+            plus_ctl,
+            ui.scope_id().with(("om_pane_zoom_in", pane_idx)),
+            Sense::click(),
+        );
+        let fit_resp = ui.interact(
+            fit_ctl,
+            ui.scope_id().with(("om_pane_zoom_fit", pane_idx)),
+            Sense::click(),
+        );
+        let centre = [rect.center().x, rect.center().y];
+        if minus_resp.clicked() {
+            view = pane_zoom_about(area, full_w, full_h, &view, centre, 0.8);
+            view_changed = true;
+            t = pane_transform(area, full_w, full_h, &view);
+        }
+        if plus_resp.clicked() {
+            view = pane_zoom_about(area, full_w, full_h, &view, centre, 1.25);
+            view_changed = true;
+            t = pane_transform(area, full_w, full_h, &view);
+        }
+        if fit_resp.clicked() {
+            view.reset_fit();
+            view_changed = true;
+            t = pane_transform(area, full_w, full_h, &view);
+        }
+        let controls_zone = minus_ctl.union(fit_ctl).expand(3.0);
+
+        // ---- Pick click: press moved < 4 px and released on the pane ------
+        let mut pick: Option<[f64; 2]> = None;
+        let pointer_pos = resp.interact_pointer_pos();
+        let primary_down = ui.input(|i| i.pointer.primary_down());
+        if resp.is_pointer_button_down_on()
+            && self.board_scan_ui.manual_press[pane_idx].is_none()
+        {
+            if let Some(pos) = pointer_pos {
+                self.board_scan_ui.manual_press[pane_idx] = Some(pos);
+            }
+        }
+        let press_origin = self.board_scan_ui.manual_press[pane_idx];
+        if resp.clicked() {
+            if let (Some(origin), Some(pos)) = (press_origin, pointer_pos) {
+                let is_click = is_pick_click(
+                    [origin.x, origin.y],
+                    [pos.x, pos.y],
+                    PANE_CLICK_SLOP_PX,
+                );
+                if is_click
+                    && !resp.double_clicked()
+                    && rect.contains(pos)
+                    && !controls_zone.contains(pos)
+                {
+                    let raw = pane_screen_to_image(&t, [pos.x, pos.y]);
+                    // Accept only points on the image (±2 logical px).
+                    let tol_img = 2.0 / t.scale.max(1e-4) as f64;
+                    if raw[0] >= -tol_img
+                        && raw[1] >= -tol_img
+                        && raw[0] <= full_w as f64 + tol_img
+                        && raw[1] <= full_h as f64 + tol_img
+                    {
+                        let raw = [
+                            raw[0].clamp(0.0, full_w as f64),
+                            raw[1].clamp(0.0, full_h as f64),
+                        ];
+                        let holes = if is_front {
+                            &self.two_sided.manual.front_holes
+                        } else {
+                            &self.two_sided.manual.back_holes
+                        };
+                        // Snap within ~12 screen px: zooming in makes the
+                        // tolerance smaller in image pixels -> precise picks.
+                        let max_dist_img = pane_snap_tolerance_img(t.scale);
+                        pick = Some(ManualPickState::snap_hole(holes, raw, max_dist_img));
+                    }
+                }
+            }
+            self.board_scan_ui.manual_press[pane_idx] = None;
+        } else if !primary_down {
+            self.board_scan_ui.manual_press[pane_idx] = None;
+        }
+        if view_changed {
+            if is_front {
+                self.two_sided.manual.front_view = view;
+            } else {
+                self.two_sided.manual.back_view = view;
+            }
+        }
+
+        // ---- Image ---------------------------------------------------------
         if let Some(id) = tex_id {
+            let img_rect = Rect::from_min_size(
+                pos2(t.origin[0], t.origin[1]),
+                vec2(full_w as f32 * t.scale, full_h as f32 * t.scale),
+            );
             painter.image(
                 id,
-                fit,
+                img_rect,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
+            painter.rect_stroke(
+                img_rect.expand(1.0),
+                CornerRadius::same(2),
+                Stroke::new(1.0, alpha(overlay::MEASUREMENT, 70)),
+                StrokeKind::Outside,
+            );
         }
-        painter.rect_stroke(
-            fit.expand(1.0),
-            CornerRadius::same(2),
-            Stroke::new(1.0, alpha(overlay::MEASUREMENT, 70)),
-            StrokeKind::Outside,
-        );
 
-        // Detected holes: small cyan rings.
+        let holes: &[om_align::DetectedHole] = if is_front {
+            &self.two_sided.manual.front_holes
+        } else {
+            &self.two_sided.manual.back_holes
+        };
+        // Detected holes: cyan rings scaled with the zoom (min 3.5 px).
         for h in holes {
-            let sp = img_to_screen(fit, full_w, full_h, h.position);
-            if !fit.expand(2.0).contains(sp) {
+            let sp = pane_image_to_screen(&t, h.position);
+            let sp = pos2(sp[0], sp[1]);
+            if !rect.expand(2.0).contains(sp) {
                 continue;
             }
-            let r = (h.radius as f32 * fit.width() / full_w.max(1) as f32).clamp(3.5, 9.0);
+            let r = (h.radius as f32 * t.scale).clamp(3.5, 22.0);
             painter.circle_stroke(sp, r, Stroke::new(1.2, alpha(overlay::MEASUREMENT, 185)));
         }
 
@@ -1566,7 +1726,11 @@ impl OpenMicroApp {
             (&self.two_sided.manual.back_pts, overlay::MEASUREMENT)
         };
         for (i, pt) in pts.iter().enumerate() {
-            let sp = img_to_screen(fit, full_w, full_h, *pt);
+            let sp = pane_image_to_screen(&t, *pt);
+            let sp = pos2(sp[0], sp[1]);
+            if !rect.expand(14.0).contains(sp) {
+                continue;
+            }
             painter.circle_filled(sp, 10.0, alpha(CANVAS_CHIP_BG, 235));
             painter.circle_stroke(sp, 10.0, Stroke::new(1.6, marker_color));
             painter.text(
@@ -1584,47 +1748,72 @@ impl OpenMicroApp {
             self.two_sided.manual.pending_back
         };
         if let Some(pt) = pending {
-            let sp = img_to_screen(fit, full_w, full_h, pt);
-            painter.circle_stroke(sp, 10.0, Stroke::new(2.2, p.accent));
-            painter.line_segment(
-                [pos2(sp.x - 15.0, sp.y), pos2(sp.x + 15.0, sp.y)],
-                Stroke::new(1.2, alpha(p.accent, 200)),
-            );
-            painter.line_segment(
-                [pos2(sp.x, sp.y - 15.0), pos2(sp.x, sp.y + 15.0)],
-                Stroke::new(1.2, alpha(p.accent, 200)),
-            );
+            let sp = pane_image_to_screen(&t, pt);
+            let sp = pos2(sp[0], sp[1]);
+            if rect.expand(20.0).contains(sp) {
+                painter.circle_stroke(sp, 10.0, Stroke::new(2.2, p.accent));
+                painter.line_segment(
+                    [pos2(sp.x - 15.0, sp.y), pos2(sp.x + 15.0, sp.y)],
+                    Stroke::new(1.2, alpha(p.accent, 200)),
+                );
+                painter.line_segment(
+                    [pos2(sp.x, sp.y - 15.0), pos2(sp.x, sp.y + 15.0)],
+                    Stroke::new(1.2, alpha(p.accent, 200)),
+                );
+            }
         }
 
-        // Pane caption.
-        let (title, sub) = if is_front {
-            ("FRONT", format!("{} holes", holes.len()))
-        } else {
-            ("BACK", format!("{} holes", holes.len()))
-        };
+        // Pane caption + zoom controls.
+        let title = if is_front { "FRONT" } else { "BACK" };
         paint_tag(
             &painter,
             pos2(rect.left() + 10.0, rect.top() + 8.0),
-            &format!("{title} · {sub}"),
+            &format!("{title} · {} holes", holes.len()),
             if is_front { p.accent } else { overlay::MEASUREMENT },
             alpha(CANVAS_CHIP_BG, 230),
         );
+        let ctl_fg = Color32::from_rgb(0xEC, 0xEE, 0xF0);
+        let paint_ctl = |r: Rect, text: &str, hovered: bool, active: bool| {
+            let bg = if active {
+                p.accent
+            } else {
+                alpha(CANVAS_CHIP_BG, if hovered { 245 } else { 215 })
+            };
+            painter.rect_filled(r, CornerRadius::same(5), bg);
+            painter.rect_stroke(
+                r,
+                CornerRadius::same(5),
+                Stroke::new(
+                    1.0,
+                    if active {
+                        p.accent
+                    } else {
+                        Color32::from_white_alpha(if hovered { 52 } else { 28 })
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                r.center(),
+                Align2::CENTER_CENTER,
+                text,
+                FontId::new(10.0, FontFamily::Monospace),
+                if active { p.accent_ink } else { ctl_fg },
+            );
+        };
+        let pct_text = format!("{:.0}%", view.effective_zoom() * 100.0);
+        paint_ctl(minus_ctl, "−", minus_resp.hovered(), false);
+        paint_ctl(pct_ctl, &pct_text, false, false);
+        paint_ctl(plus_ctl, "+", plus_resp.hovered(), false);
+        paint_ctl(fit_ctl, "Fit", fit_resp.hovered(), view.fit);
 
-        // Click -> snapped full-resolution coordinates.
-        if resp.hovered() {
+        // Cursor feedback.
+        if resp.dragged() {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if resp.hovered() {
             ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
         }
-        if resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                if fit.expand(2.0).contains(pos) {
-                    let raw = screen_to_img(pos, fit, full_w, full_h);
-                    // Snap within ~12 screen px of a detected hole.
-                    let max_dist_img = 12.0 * full_w as f64 / fit.width().max(1.0) as f64;
-                    return Some(ManualPickState::snap_hole(holes, raw, max_dist_img));
-                }
-            }
-        }
-        None
+        pick
     }
 }
 
