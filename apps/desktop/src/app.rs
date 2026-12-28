@@ -263,7 +263,7 @@ pub struct OpenMicroApp {
 impl OpenMicroApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
-        let session = CameraSession::start_fake();
+        let session = CameraSession::start_auto();
         tracing::info!(
             camera = %session.camera_name(),
             format = %session.format_summary(),

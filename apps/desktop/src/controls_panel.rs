@@ -199,9 +199,7 @@ impl OpenMicroApp {
                     .color(p.text_faint),
             );
             if let Some(err) = self.session.last_error.clone() {
-                if status != SessionStatus::Live {
-                    ui.label(RichText::new(err).size(11.0).color(p.danger));
-                }
+                ui.label(RichText::new(err).size(11.0).color(p.danger));
             }
             ui.add_space(4.0);
             let rescan = Button::new(RichText::new("Rescan cameras").size(11.0).color(p.text_dim))
@@ -341,25 +339,81 @@ impl OpenMicroApp {
         ui.add_space(2.0);
         self.ui_controls(ui);
 
-        // ---- Software adjustments (placeholders) ---------------------------
+        // ---- Software adjustments (applied after capture) ------------------
         ui.add_space(12.0);
-        theme::section_label(ui, &p, "Software adjustments");
+        theme::section_label(ui, &p, "Software adjustments — applied after capture");
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(
-                "Applied in the pipeline after capture, not inside the camera. Available once the image pipeline is wired up.",
-            )
-            .size(11.0)
-            .color(p.text_faint),
-        );
+        self.ui_software_adjustments(ui);
+    }
+
+    /// Software image adjustments bound directly to `session.adjustments`.
+    /// The next processed frame reflects any edit; the section is always visible.
+    fn ui_software_adjustments(&mut self, ui: &mut Ui) {
+        let p = self.palette();
+        let defaults = om_image::ImageAdjustments::default();
+        let mut adj = self.session.adjustments;
+        let mut changed = false;
+        let modified = !adj.is_identity();
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Not inside the camera — applied in the pipeline.")
+                    .size(11.0)
+                    .color(p.text_faint),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if modified {
+                    let reset = Button::new(RichText::new("Reset all").size(11.0).color(p.text_dim))
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0, p.line))
+                        .corner_radius(5)
+                        .min_size(vec2(0.0, 22.0));
+                    if ui.add(reset).clicked() {
+                        adj = defaults;
+                        changed = true;
+                    }
+                }
+            });
+        });
         ui.add_space(4.0);
-        for (label, pct) in [
-            ("White balance", 0.5),
-            ("Exposure", 0.55),
-            ("Gain", 0.4),
-            ("Sharpness", 0.5),
-        ] {
-            widgets::disabled_slider_row(ui, &p, label, pct);
+
+        changed |= adjustment_slider_row(
+            ui, &p, "Brightness", &mut adj.brightness, -100.0..=100.0,
+            defaults.brightness, 1.0, 0,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Contrast", &mut adj.contrast, -100.0..=100.0,
+            defaults.contrast, 1.0, 0,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Saturation", &mut adj.saturation, 0.0..=200.0,
+            defaults.saturation, 1.0, 0,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Hue", &mut adj.hue_deg, -180.0..=180.0,
+            defaults.hue_deg, 1.0, 0,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Gamma", &mut adj.gamma, 0.1..=3.0,
+            defaults.gamma, 0.01, 2,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Temperature", &mut adj.temperature, -100.0..=100.0,
+            defaults.temperature, 1.0, 0,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Tint", &mut adj.tint, -100.0..=100.0,
+            defaults.tint, 1.0, 0,
+        );
+        changed |= adjustment_slider_row(
+            ui, &p, "Sharpness", &mut adj.sharpness, 0.0..=100.0,
+            defaults.sharpness, 1.0, 0,
+        );
+        changed |= adjustment_bool_row(ui, &p, "Invert", &mut adj.invert, defaults.invert);
+        changed |= adjustment_bool_row(ui, &p, "Grayscale", &mut adj.grayscale, defaults.grayscale);
+
+        if changed {
+            self.session.adjustments = adj;
         }
     }
 
@@ -604,6 +658,20 @@ impl OpenMicroApp {
             kv_row(
                 ui,
                 &p,
+                "Controls",
+                &format!(
+                    "{} · {}",
+                    self.session.controls.len(),
+                    if self.session.has_uvc_transport() {
+                        "UVC link"
+                    } else {
+                        "device only"
+                    }
+                ),
+            );
+            kv_row(
+                ui,
+                &p,
                 "Live format",
                 &self.session.format_summary(),
             );
@@ -832,6 +900,126 @@ impl OpenMicroApp {
             );
         }
     }
+}
+
+
+/// One software adjustment row: label + reset (when changed) + SW chip, then a
+/// slider with an editable numeric field. Returns true when the value changed.
+#[allow(clippy::too_many_arguments)]
+fn adjustment_slider_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    default: f32,
+    step: f64,
+    decimals: usize,
+) -> bool {
+    let mut changed = false;
+    let modified = (*value - default).abs() > 1e-6;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+        ui.label(
+            RichText::new(label)
+                .size(12.5)
+                .color(if modified { p.text } else { p.text_dim }),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+            if modified
+                && widgets::icon_button(
+                    ui,
+                    p,
+                    Icon::Reset,
+                    "Reset to default",
+                    false,
+                    vec2(20.0, 20.0),
+                )
+                .clicked()
+            {
+                *value = default;
+                changed = true;
+            }
+            theme::chip(ui, "SW", p.accent, p.accent_soft)
+                .on_hover_text("Software control — applied after capture");
+        });
+    });
+    let original = *value;
+    let (min, max) = (*range.start(), *range.end());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        let field_w = 46.0;
+        let slider_w = (ui.available_width() - field_w - 12.0).max(60.0);
+        ui.spacing_mut().slider_width = slider_w;
+        let _ = ui.add(
+            Slider::new(value, min..=max)
+                .step_by(step)
+                .show_value(false)
+                .trailing_fill(true),
+        );
+        ui.add_sized(
+            [field_w, 22.0],
+            DragValue::new(value)
+                .range(min..=max)
+                .speed(step)
+                .fixed_decimals(decimals),
+        );
+    });
+    if (*value - original).abs() > 0.0 {
+        changed = true;
+    }
+    ui.add_space(8.0);
+    changed
+}
+
+/// Boolean software adjustment row (Invert / Grayscale). Returns true on change.
+fn adjustment_bool_row(
+    ui: &mut Ui,
+    p: &Palette,
+    label: &str,
+    value: &mut bool,
+    default: bool,
+) -> bool {
+    let mut changed = false;
+    let modified = *value != default;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+        ui.label(
+            RichText::new(label)
+                .size(12.5)
+                .color(if modified { p.text } else { p.text_dim }),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+            if modified
+                && widgets::icon_button(
+                    ui,
+                    p,
+                    Icon::Reset,
+                    "Reset to default",
+                    false,
+                    vec2(20.0, 20.0),
+                )
+                .clicked()
+            {
+                *value = default;
+                changed = true;
+            }
+            theme::chip(ui, "SW", p.accent, p.accent_soft)
+                .on_hover_text("Software control — applied after capture");
+        });
+    });
+    let original = *value;
+    if ui
+        .checkbox(value, RichText::new("Enabled").size(12.0).color(p.text_dim))
+        .changed()
+        && *value != original
+    {
+        changed = true;
+    }
+    ui.add_space(8.0);
+    changed
 }
 
 fn format_option_label(f: &om_core::camera::VideoFormat) -> String {
