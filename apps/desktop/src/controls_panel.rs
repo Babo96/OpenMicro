@@ -1314,11 +1314,28 @@ impl OpenMicroApp {
             ui.set_width(ui.available_width());
             let (chip, calibrated) = self.mark.calibration_chip();
             let cal_fg = if calibrated { p.success } else { p.warning };
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 3.2, cal_fg);
-                ui.label(RichText::new(&chip).size(12.5).strong().color(p.text));
-            });
+            let chip_resp = ui
+                .horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.2, cal_fg);
+                    ui.label(RichText::new(&chip).size(12.5).strong().color(p.text));
+                })
+                .response;
+            let chip_resp = ui
+                .interact(
+                    chip_resp.rect,
+                    ui.make_persistent_id("om_panel_calib_chip"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(if calibrated {
+                    "Calibration — click to open"
+                } else {
+                    "Not calibrated — click to open calibration"
+                });
+            if chip_resp.clicked() {
+                self.mark.calib_window = true;
+            }
             ui.add_space(2.0);
             ui.label(
                 RichText::new(if calibrated {

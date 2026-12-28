@@ -4,8 +4,8 @@
 
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, CentralPanel, Color32, CornerRadius, FontFamily, FontId, Frame,
-    Layout, Margin, Painter, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2,
+    Label, Layout, Margin, Painter, PointerButton, Pos2, Rect, RichText, Sense, Stroke, StrokeKind,
+    Ui, UiBuilder, Vec2,
 };
 use om_measure::Calibration;
 
@@ -557,7 +557,24 @@ impl OpenMicroApp {
                             }
                             let (chip, ok) = self.mark.calibration_chip();
                             let c = if ok { overlay::SUCCESS } else { overlay::WARNING };
-                            ui.label(RichText::new(if ok { chip } else { "px".into() }).size(10.0).color(c));
+                            let resp = ui
+                                .add(
+                                    Label::new(
+                                        RichText::new(if ok { chip } else { "px".into() })
+                                            .size(10.0)
+                                            .color(c),
+                                    )
+                                    .sense(Sense::click()),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(if ok {
+                                    "Calibration — click to open"
+                                } else {
+                                    "Not calibrated — click to open calibration"
+                                });
+                            if resp.clicked() {
+                                self.mark.calib_window = true;
+                            }
                         });
                 },
             );
