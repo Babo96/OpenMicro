@@ -1,0 +1,53 @@
+# OpenMicro
+
+Cross-platform (macOS / Linux / Windows) Rust reimplementation of the features of the Yizhuan
+vendor microscope software (MII ImageView 2021 / ToupView OEM, VS-V Draw, VimicroCam), optimised
+for electronics work: PCB reverse engineering, inspection, and soldering/rework.
+
+The app controls and displays any UVC USB microscope camera, adds Electroscope-style marking
+and calibrated measurement, and layers electronics-specific workflows on top.
+
+## Status
+
+Planning / evaluation complete; implementation not started. Read the documents below.
+
+## Documents
+
+| File | What it covers |
+|---|---|
+| [`docs/software-evaluation.md`](docs/software-evaluation.md) | What the vendor package actually contains, complete function inventory of the three Windows programs + backend DLLs, exact ranges/defaults, live connected-camera findings, Electroscope comparison, feasibility and parity tiers |
+| [`docs/implementation-plan.md`](docs/implementation-plan.md) | Rust vs Go decision, UI stack decision, architecture + crate mapping, platform camera/control backends, imaging pipeline, measurement/annotation engine, recording, phases M0–M5 with estimates, feature traceability matrix, testing, risks, open decisions |
+| [`docs/ui-design.md`](docs/ui-design.md) | Modern "Darkroom Instrument" design brief: design tokens, IA, panels, interactions, accessibility, electronics workbench presets, marking palette, Quick Caliper, Solder/Reverse-engineer wireframes |
+| [`docs/feature-proposals-electronics.md`](docs/feature-proposals-electronics.md) | Prioritised feature proposals for PCB reverse engineering, soldering, marking/measuring, software image pipeline, automation |
+| [`docs/device-findings.md`](docs/device-findings.md) | Live device evidence for the connected microscope (`0ac8:3420`): descriptors, modes, fps measurements, UVC control probe results, macOS libusb path |
+
+## Key findings in one screen
+
+- **Vendor package** = 3 Windows-only apps: MII ImageView 2021 (OEM ToupView by ToupTek — the real
+  full-featured camera + image analysis suite, multiple backends), VS-V Draw (Qt5/OpenCV camera +
+  calibrated drawing/measurement, dongle-protected), VimicroCam (2008 DirectShow AmCap sample).
+  ToupTek driver INF covers ToupTek USB cameras only.
+- **Connected camera** = `0ac8:3420` ("Linux Foundation / Webcam gadget"), UVC 1.0, **MJPEG only**,
+  7 modes 320×240 → 3840×2160 at 30/15/10 fps (measured ~28–37 fps via AVFoundation).
+- **Actually working UVC controls on this unit**: brightness, contrast, saturation, sharpness,
+  gamma, power-line frequency, focus (relative value), focus-auto; stub exposure; everything else
+  (gain, hue, WB temperature, backlight, XU controls) stalls. Software pipeline is therefore
+  essential for WB/exposure/gain-like controls.
+- **macOS control path**: UVC class requests while AVFoundation streams—production route IOKit
+  user-space `ControlRequest` (Chromium/CameraController approach); libusb endpoint-0 requests
+  without claiming interfaces were verified unprivileged on this Mac. AVFoundation alone exposes
+  no image controls.
+- **Recommended stack**: Rust workspace; core crates (`om-core`, `om-uvc`, `om-camera`, `om-ctrl`,
+  `om-image`, `om-annotate`, `om-measure`, `om-record`, `om-session`) + egui/eframe (wgpu) desktop
+  app. Linux = V4L2, Windows = Media Foundation + KsProperty/DirectShow, macOS = AVFoundation +
+  IOKit `ControlRequest` (libusb fallback).
+- **Roadmap**: M0 spikes → M1 core viewer (~2–3 wks) → M2 electronics marking & measurement
+  (~2–3 wks) → M3 PCB RE toolkit (stitch/EDF/HDR/compare/templates) → M4 full MII analysis parity
+  → M5 polish/distribution/MCP.
+
+## Analysis workspace
+
+`analysis/` holds extracted vendor files, probe source, and raw results used to produce the
+documents. It is not intended for redistribution (vendor binaries remain under their own
+licenses; the Electroscope source maps extracted there are MIT). The app itself is a clean-room
+reimplementation: no vendor code or binaries are reused.

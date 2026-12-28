@@ -1,0 +1,25 @@
+# Rust build output
+/target/
+**/*.rs.bk
+Cargo.lock.orig
+
+# Local raw analysis artifacts (vendor binaries, extracted files, venvs)
+/analysis/
+tools/camera-probes/.venv/
+tools/camera-probes/probe_iousb
+tools/camera-probes/probe_iface
+tools/camera-probes/uvc_ctrl
+tools/camera-probes/uvc_ctrl2
+tools/camera-probes/uvc_set_test
+tools/camera-probes/uvc_ct_set
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# BEGIN oh-my-opencode-slim worktrees
+.slim/worktrees/
+.slim/worktrees.json
+# END oh-my-opencode-slim worktrees
