@@ -90,11 +90,13 @@ app is a thin egui shell. This leaves a future Tauri/web frontend or a CLI/MCP U
 - **GPU:** `wgpu` (via eframe). Custom shader pipeline for NV12/MJPEG scaling and adjustment
   filters.
 - **Geometry/measurement:** `nalgebra`/`glam`, `kurbo` (vector shapes) or custom; `geo` optional.
-- **Recording:** MJPEG stream-copy to MOV/AVI as lowest-CPU default where capture provides MJPEG;
-  `openh264` (BSD-2; note Cisco binary patent coverage) + `mp4` muxer for H.264 MP4; optional
-  `video-rs` 0.13 / `ffmpeg-next` 9.1 (FFmpeg, LGPL/GPL; beware GPL if built with libx264) /
-  bundled FFmpeg sidecar for hardware encoders and wider codecs. Record clean frames + overlay
-  metadata separately and burn overlays at export.
+- **Recording (hardware-first, see §5.2/§5.5):** platform hardware encoders preferred —
+  macOS VideoToolbox/AVAssetWriter (H.264/HEVC), Windows Media Foundation Sink Writer with
+  hardware transforms, Linux VA-API/V4L2-M2M via optional ffmpeg/GStreamer sidecar — with
+  `openh264` (BSD-2; Cisco binary patent coverage) + `mp4` muxer as the always-available software
+  fallback. MJPEG stream-copy (passthrough) to AVI/MOV where capture delivers MJPEG, as the
+  zero-encode option. Record clean frames + overlay metadata separately where possible and burn
+  overlays at export.
 - **Persistence:** `serde`/`serde_json`, `toml` (settings), `directories` (config dirs),
   `rusqlite` optional (library index).
 - **Networking/automation:** `axum`/`tokio` or `tiny_http` + `serde_json` (localhost MCP/HTTP),
@@ -240,10 +242,16 @@ output (NV12) is used. Only the latest frame is queued for live view (drop-stale
 ### 5.1 Live path (GPU-first)
 
 1. Capture backend produces raw frame (MJPEG bytes or NV12).
-2. **Decode/normalize**:
-   - MJPEG → RGB via `zune-jpeg` (SIMD, baseline/progressive) or `turbojpeg`; evaluate
-     throughput at 4K30; decode on a worker pool, drop stale frames.
-   - NV12 → GPU shader (Y + UV textures) to RGB, avoiding CPU conversion.
+2. **Decode / colour conversion — off the CPU wherever the OS can do it**:
+   - macOS: AVFoundation already hands us decoded NV12 (`420v`) from the UVC MJPEG stream — no
+     CPU JPEG decode. Upload Y and UV planes as wgpu textures and convert/scale in the fragment
+     shader (no CPU RGBA frame on the live path).
+   - Linux: V4L2 delivers MJPEG; decode with `turbojpeg` on a worker pool (fast SIMD) for live
+     view; where a V4L2 M2M / VA-API JPEG decoder exists, prefer it. Upload RGBA/NV12 to GPU.
+   - Windows: Media Foundation SourceReader decodes MJPEG→NV12 in the OS pipeline and delivers
+     NV12; GPU shader converts/uploads. Fallback: request raw MJPEG and decode with turbojpeg.
+   - CPU fallback (`om-image::decode_frame`) remains for snapshot/export, tests, and machines
+     where the GPU/OS path is unavailable.
 3. **Adjustment stage** (wgsl shader for preview, deterministic CPU/math equivalent for
    snapshot/export): brightness, contrast, saturation, hue, gamma, white balance gains/temp-tint,
    invert/negative, tone mapping, optional sharpen (unsharp mask as separable shader pass) and
@@ -256,7 +264,58 @@ output (NV12) is used. Only the latest frame is queued for live view (drop-stale
 6. **Backpressure/latency**: latest-frame ring of 1; camera buffer depth minimal; measure
    capture→display latency (timestamp through stages) in diagnostics.
 
-### 5.2 Snapshot, export, project model
+### 5.2 Hardware acceleration (decode / encode) — design
+
+**Requirement:** use OS-native hardware acceleration where available, *especially for recording*,
+to keep CPU/OS load low; fall back to software transparently.
+
+**Decode**
+- *Live:* OS decode + GPU colour conversion as in §5.1; software adjustments become a wgsl shader
+  stage (brightness, contrast, saturation, hue, gamma, WB gains, invert, tone map, optional
+  sharpen pass) so the CPU only handles camera hand-off and small control transfers. Overlays
+  stay vector in the egui layer.
+- *Video playback (later):* OS hardware decode — macOS VideoToolbox/AVPlayer; Windows Media
+  Foundation SourceReader with DXVA (`MF_SOURCE_READER_D3D_MANAGER` + D3D11 device manager);
+  Linux VA-API/GStreamer. CPU fallback only if native decode fails.
+
+**Encode (recording)** — `VideoEncoder` abstraction in `om-record`:
+
+```text
+EncoderConfig { codec: H264 | Hevc, width, height, fps, bitrate_bps,
+                keyframe_interval, quality, accel: Auto | HardwareOnly | SoftwareOnly }
+EncoderBackend {
+  macOS   : VideoToolbox VTCompressionSession / AVAssetWriter (NV12 CVPixelBuffer input, H.264 + HEVC, HW on Apple silicon)
+  Windows : Media Foundation Sink Writer (MFCreateSinkWriterFromURL + MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS;
+            vendor HW MFTs NVENC/QSV/AMF when present; Media Foundation SW H.264 MFT fallback)
+  Linux   : VA-API (h264_vaapi / hevc_vaapi via ffmpeg sidecar or GStreamer vaapi*enc; V4L2 M2M h264_v4l2m2m on SoCs)
+  Fallback: openh264 + mp4 muxer (always available, guaranteed correctness)
+  Zero-encode: MJPEG passthrough AVI/MOV writer (lossless original bitstream, ~0% CPU; macOS needs an encoder or MJPEG passthrough from capture)
+}
+```
+
+- **Selection policy:** `accel = Auto` (default) probes the hardware encoder when recording
+  starts; if creation or the first keyframe fails, fall back to software for that session, show
+  one toast, and surface the active backend in status/diagnostics — e.g.
+  `Rec: HEVC · VideoToolbox HW` or `Rec: H.264 · openh264 SW`. User setting: Auto / Prefer
+  hardware / Software only.
+- **Encoder input:** prefer NV12 zero-copy (macOS CVPixelBuffer → VTCompressionSession; Windows
+  MF NV12; Linux VA-API surfaces). GPU shader adjustments can be applied before encoding; the
+  default records the processed image as shown (option to record clean + sidecar recipe later).
+- **Bitrate presets:** high quality (e.g. 20–30 Mbps @1080p, 60–100 Mbps @4K), balanced, small;
+  keyframe interval 1–4 s; HEVC where available.
+- **Replay ring buffer memory:** never keep raw NV12/RGBA for 30 s (5+ GB at 1080p). Store
+  compressed frames: MJPEG passthrough when available; otherwise a short-GOP hardware-encoder
+  ring or low-rate turbojpeg snapshots (~5 ms/frame at 1080p) inside the ring.
+- **Linux specifics:** hardware encode/decode availability depends on VA-API drivers or V4L2
+  M2M devices; detect at runtime (`/dev/dri/renderD*`, `v4l2-ctl --list-devices`) and use FFmpeg
+  sidecar/GStreamer when present; otherwise openh264 software fallback.
+- **Performance targets:** 1080p30 recording via hardware encoder < ~10 % CPU on Apple silicon /
+  modern x86; 4K30 where the hardware supports it; MJPEG passthrough ~0 %.
+- **Verification:** per-platform tests encode a 2 s synthetic clip, validate with ffprobe, and
+  report which backend (HW/SW) was selected; benchmark CPU load; force-software and simulated
+  hardware-failure fallback tests; status-bar/Diagnostics shows the active paths.
+
+### 5.3 Snapshot, export, project model
 
 - Snap: freeze current raw frame (or request still at chosen snap resolution) → apply full-res
   pipeline → render annotations if "include overlays" → encode PNG (default), JPEG (quality),
@@ -270,7 +329,7 @@ output (NV12) is used. Only the latest frame is queued for live view (drop-stale
 - Undo/redo: command stack over document mutations (annotations, measurements, layer ops,
   processing apply as new doc; also state snapshots for image ops).
 
-### 5.3 Calibration corrections
+### 5.4 Calibration corrections
 
 - Dark-frame: average of N dark captures (no illumination); subtract (with black clamp) before
   adjustments.
@@ -278,7 +337,7 @@ output (NV12) is used. Only the latest frame is queued for live view (drop-stale
   `.ffc`-like file (our JSON/TIFF float or 8-bit); warning when exposure/gain/optics changed.
 - Dark/flat apply in shader (texture) and CPU export path; toggle enable.
 
-### 5.4 Advanced processing (later phases)
+### 5.5 Advanced processing (later phases)
 
 Pure-Rust first: convolution/morphology, filters, color quantization, CLAHE, histogram
 equalization, curve, pseudo color, line profile, surface plot, binary/range, watershed/OTSU/
@@ -329,14 +388,16 @@ functionality. `imagepro.dll` export list is the reference feature checklist.
 
 - **Replay ring buffer (P2):** keep last N seconds of compressed frames in memory (configurable,
   ~5–30 s) with timestamps; freeze/replay scrubber; save clip or frame from buffer.
-- **Recording formats:**
-  - MJPEG passthrough to AVI/MP4 where capture gives MJPEG (Linux V4L2 / Windows MF MJPEG) —
-    no re-encode, low CPU, full sensor quality.
-  - H.264 (and HEVC where available) MP4 via `openh264` + `mp4` muxer as default cross-platform
-    encoder (video-only; AAC optional later via `opus`/AAC, likely not needed for microscope).
-  - Optional hardware encoders (VideoToolbox macOS, Media Foundation Windows, VAAPI/NVENC Linux)
-    through `ffmpeg`/`video-rs` integration if bundled; fallback to software.
-  - Audio: none by default (microscope use); optional microphone for spoken notes (later).
+- **Recording formats (hardware-first — see §5.2):**
+  - **Hardware H.264 / HEVC MP4** as the default where available: macOS VideoToolbox /
+    AVAssetWriter, Windows Media Foundation Sink Writer with `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS`,
+    Linux VA-API / V4L2-M2M (ffmpeg sidecar or GStreamer). Auto-fallback to software with a
+    visible backend indicator (e.g. `Rec: HEVC · VideoToolbox HW`).
+  - **Software fallback:** `openh264` + `mp4` muxer (H.264; video-only, AAC optional later).
+  - **MJPEG passthrough** to AVI (and MOV) where capture gives MJPEG (Linux V4L2 / Windows MF
+    MJPEG; also a zero-encode option on cameras that deliver MJPEG) — no re-encode, ~0 % CPU,
+    full sensor quality.
+  - **Audio:** none by default (microscope use); optional microphone for spoken notes (later).
 - **Time-lapse / auto capture:** interval, count/end-time, optional marker frames; batch record;
   pause/resume; safe finalize on crash.
 - **Video playback (later):** open recorded files (MP4/MKV/AVI/MOV) via ffmpeg or native, frame
@@ -422,7 +483,8 @@ treat as relative sizing (M0–M2 are the critical path).
   controls with Auto/Manual, numeric entry, reset; software adjustments pipeline (brightness,
   contrast, saturation, hue, sharper, gamma, WB, exposure compensation, invert, grayscale, tone);
   presets; histogram; focus meter; freeze; zoom/pan/fit/1:1; orientation flip/rotate; snap
-  (PNG/JPEG/TIFF) with naming & sidecar; record (MJPEG-passthrough or H.264 MP4); replay ring
+  (PNG/JPEG/TIFF) with naming & sidecar; record with hardware H.264/HEVC MP4 where available
+  (VideoToolbox / Media Foundation HW / VA-API; openh264 fallback; MJPEG passthrough); replay ring
   buffer (if time) or defer; settings persistence; diagnostics/log export; Darkroom Instrument
   theme; shortcuts; toasts/reconnect UI.
 - Exit criteria: daily-driver live view on all 3 OSes with our camera and a standard webcam;
@@ -491,7 +553,7 @@ weeks; M4 is the long tail (2–3 months) for full MII analysis parity; M5 conti
 | Hardware controls: brightness, contrast, saturation, sharpness, gamma, power line, focus | M1 | macOS libusb ep0 UVC requests; Linux V4L2; Windows KsProperty; probe + read-back |
 | Exposure/gain/white balance/temperature/tint, auto exposure policy | M1 | Hardware where supported; **software fallback + SW-AE loop** on this unit |
 | Snap / Quick save / Save As formats; RGB24/48/RAW, bit depth | M1 (8-bit PNG/JPEG/TIFF); M4 (extra formats) | RAW/>8-bit/DNG only when a backend supplies it (not this UVC unit) |
-| Record MP4 H.264/H.265, bitrate/quality/keyframe/time-limit; batch record | M1 (H.264 + MJPEG passthrough); M4 (H.265, options) | openh264/ffmpeg optional; MJPEG AVI passthrough |
+| Record MP4 H.264/H.265, bitrate/quality/keyframe/time-limit; batch record | M1 (hardware H.264/HEVC where available + openh264 fallback + MJPEG passthrough); M4 (full options/H.265 everywhere) | `VideoEncoder` abstraction with VideoToolbox / Media Foundation / VA-API backends; AVI MJPEG writer; auto-fallback + UI indicator |
 | Time-lapse / auto capture | M1–M2 | Interval 1–3600 s, count, naming |
 | Broadcast send/receive; Open Video; network cameras | M5 (optional) | Not core; `toupnam` equivalents later |
 | Dark field / flat field correction; black balance; gray calibration | M3 | CPU/GPU correction + wizard; `.ffc`-style export |
@@ -567,7 +629,7 @@ weeks; M4 is the long tail (2–3 months) for full MII analysis parity; M5 conti
 | Scope explosion (full MII suite) | Never ships | High | Phase gates; MVP = M1+M2; M4 estimated and optional; mark exclusions explicitly |
 | UVC XU vendor controls unknown | Missing vendor features | Low for this camera | Not required; leave extensibility; document; no claims |
 | Measurement accuracy / user trust | Wrong engineering decisions | Medium–High | Calibration chip always visible, explicit uncalibrated state, edge-snap preview, test with known references (pin headers/caliper), tolerance math unit tests |
-| Recording encoder licensing/packaging | Legal/distribution friction | Low–Med | openh264 (BSD) + mp4 default; MJPEG passthrough; optional system FFmpeg; audit licenses |
+| Recording encoder licensing/packaging | Legal/distribution friction | Low–Med | Prefer OS-native hardware encoders (VideoToolbox, Media Foundation, VA-API) — no bundled codec libs; openh264 (BSD) + mp4 software fallback; MJPEG passthrough; no GPL libx264 |
 | UI complexity in egui | Feels unpolished | Medium | Custom theme/widgets up front; component gallery/tests; designer tokens; optional future Tauri frontend kept possible via core separation |
 | Project persistence/crash loss | Data loss | Low–Med | Autosave, atomic writes, recover journal, sidecar copies |
 | Regressions across 3 platforms | Broken releases | Medium | CI build matrix + synthetic camera tests; hardware smoke checklist per release; feature flags |
