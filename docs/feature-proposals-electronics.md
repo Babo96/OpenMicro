@@ -98,3 +98,27 @@ release, **P2** = next, **P3** = later.
 - Therefore: most "exposure/gain/WB" UX on this camera will be **software**; features must be
   capability-gated and tested on other UVC cameras where possible (the app targets any UVC camera;
   Touptek SDK backend can be added as optional for Touptek devices).
+
+## 8. Two-sided board scan (front/back registration) — P2
+
+Workflow: scan the front side with Board Scan (tiled stitching) → flip the PCB → scan the back
+side → register back to front in a "Two-sided" view → overlay/toggle/compare or export aligned
+images. Measurements and markings can then be shared in one board coordinate frame.
+
+| Feature | Notes |
+|---|---|
+| Side tabs in Board Scan | Independent StitchSession per side (Front / Back); switch freely, re-scan or undo tiles per side |
+| Auto align — by board shape | Segment board silhouette from background (border colour model + largest component), fit mirrored similarity (flip + rotation + translation ± small scale) from contour moments/PCA, refine with ICP on contour points, score by mask IoU |
+| Auto align — by holes/vias | Detect circular through-holes/vias/annular rings on both composites (multi-scale blob + circle fitting, radius filter), then RANSAC over point pairs under mirrored similarity; refine with least-squares/ICP on inliers; radius-consistency and non-collinearity checks; report inliers + RMS residual |
+| Auto (combined) | Shape for coarse pose → holes for precise refinement; if neither reliable, prompt for manual |
+| Manual align | User clicks 2–3 corresponding features (e.g. mounting holes/vias) on front and back; mirrored similarity fitted by least squares; residual shown; undo/reset point pairs |
+| Manual adjustment | Rotation nudge (±0.1°/1°), flip H/V, translate drag, scale lock/unlink; opacity slider for overlay preview |
+| Result views | Front / Back / Overlay (onion-skin slider) / X-ray tint (back tinted cyan); overlay export (aligned back in front frame, transparent elsewhere), both composites saved |
+| Measurement integration | Registered transform maps points between sides; through-hole checks (front vs back pad mismatch), alignment report |
+| Persistence | Both side composites + registration transform stored in the project / sidecars; re-openable later |
+
+Engine API (`om-align`): `MirrorTransform` (mirrored similarity 3×3, point mapping, invert/compose,
+image warp), `detect_holes(image, cfg) -> Vec<DetectedFeature>`, `detect_board_mask(image)`,
+`align_sides(front, back, cfg) -> AlignmentResult { transform, method, confidence, inliers,
+matched_pairs, residual_rms_px }`, `apply_manual_pairs(front_pts, back_pts, mirror) -> AlignmentResult`.
+Synthetic tests use a generated board with holes/vias and mirrored/rotated/exposure-shifted back.

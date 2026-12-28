@@ -513,8 +513,10 @@ treat as relative sizing (M0–M2 are the critical path).
 - Net tracing mode/layers/net list; via counter.
 - Board scan/stitching (multi-shot panorama + live mini-map/guide), EDF focus stacking, HDR/
   exposure fusion, dark-frame/flat-field correction, glare/sharpen presets.
-- Reference overlay registration (4-corner/fiducial), board compare; project workspace/report
-  (Markdown/HTML first, PDF via print); quick-capture-to-report; library/browse basic gallery.
+- Reference overlay registration (4-corner/fiducial), board compare; **two-sided board scan**
+  (front/back registration by board shape, by via/hole matching, or manual point pairs; overlay/
+  X-ray views; overlay export); project workspace/report (Markdown/HTML first, PDF via print);
+  quick-capture-to-report; library/browse basic gallery.
 - IC marking crop/enhance mode; optionally local OCR.
 - Exit criteria: capture a full board as a stitched/EDF image, overlay reference photo with
   alignment, produce a report with measurements + annotated images from a project folder.
