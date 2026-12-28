@@ -1,0 +1,12 @@
+[package]
+name = "om-image"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+om-core.workspace = true
+bytes.workspace = true
+image.workspace = true
+zune-jpeg.workspace = true
+thiserror.workspace = true
+serde.workspace = true

@@ -1,0 +1,9 @@
+[package]
+name = "om-record"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+om-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

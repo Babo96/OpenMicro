@@ -1,0 +1,11 @@
+[package]
+name = "om-camera"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+om-core.workspace = true
+bytes.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
