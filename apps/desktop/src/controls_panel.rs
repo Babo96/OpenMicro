@@ -412,6 +412,12 @@ impl OpenMicroApp {
             });
         });
 
+        // ---- Orientation (rotation + mirroring) -----------------------------
+        ui.add_space(12.0);
+        theme::section_label(ui, &p, "Orientation");
+        ui.add_space(2.0);
+        self.ui_orientation_card(ui);
+
         // ---- Image adjustments (hardware controls) -------------------------
         ui.add_space(12.0);
         theme::section_label(ui, &p, "Image adjustments");
@@ -423,6 +429,118 @@ impl OpenMicroApp {
         theme::section_label(ui, &p, "Software adjustments — applied after capture");
         ui.add_space(2.0);
         self.ui_software_adjustments(ui);
+    }
+
+    /// Camera orientation: 0/90/180/270° clockwise rotation plus horizontal /
+    /// vertical mirroring, applied to live view, snapshots, metrics and recording.
+    fn ui_orientation_card(&mut self, ui: &mut Ui) {
+        use om_core::orientation::ImageOrientation;
+        let p = self.palette();
+        let o = self.session.orientation;
+        let locked = self.is_recording()
+            || self.board_scan.mode_active
+            || self
+                .board_scan
+                .sides
+                .iter()
+                .any(|s| s.session.tile_count() > 0);
+        theme::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Row 1: rotate in 90° steps.
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Rotate").size(11.0).color(p.text_dim));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                    let bw = ((ui.available_width() - 12.0) / 4.0).max(34.0);
+                    for (deg, label) in [(270u16, "270°"), (180, "180°"), (90, "90°"), (0, "0°")] {
+                        let active = o.rotation_deg == deg;
+                        let text = RichText::new(label)
+                            .size(11.0)
+                            .monospace()
+                            .color(if active { p.accent_ink } else { p.text });
+                        let btn = Button::new(text)
+                            .fill(if active { p.accent } else { p.raised })
+                            .stroke(Stroke::new(1.0, if active { p.accent } else { p.line }))
+                            .corner_radius(5)
+                            .min_size(vec2(bw, 24.0));
+                        if ui
+                            .add_enabled(!locked, btn)
+                            .on_hover_text(format!("Rotate {deg}° clockwise"))
+                            .clicked()
+                        {
+                            self.set_orientation(o.with_rotation(deg));
+                        }
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            // Row 2: mirror horizontal / vertical.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+                let gap = 4.0;
+                let bw = ((ui.available_width() - gap) / 2.0).max(40.0);
+                for (on, label, tip, toggle_h) in [
+                    (o.mirror_h, "Mirror H", "Mirror left ↔ right (applied before rotation)", true),
+                    (o.mirror_v, "Mirror V", "Mirror top ↔ bottom (applied before rotation)", false),
+                ] {
+                    let text = RichText::new(label).size(11.0).color(if on { p.accent_ink } else { p.text });
+                    let btn = Button::new(text)
+                        .fill(if on { p.accent } else { p.raised })
+                        .stroke(Stroke::new(1.0, if on { p.accent } else { p.line }))
+                        .corner_radius(5)
+                        .min_size(vec2(bw, 24.0));
+                    if ui
+                        .add_enabled(!locked, btn)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        if toggle_h {
+                            self.toggle_mirror_h();
+                        } else {
+                            self.toggle_mirror_v();
+                        }
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let label = o.label();
+                ui.label(
+                    RichText::new(format!("Current: {label}"))
+                        .size(10.5)
+                        .monospace()
+                        .color(if o.is_identity() { p.text_faint } else { p.text_dim }),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let reset = Button::new(
+                        RichText::new("Reset")
+                            .size(10.5)
+                            .color(if o.is_identity() { p.text_faint } else { p.text_dim }),
+                    )
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.line))
+                    .corner_radius(5);
+                    if ui
+                        .add_enabled(!locked && !o.is_identity(), reset)
+                        .on_hover_text("Back to 0° without mirroring")
+                        .clicked()
+                    {
+                        self.set_orientation(ImageOrientation::IDENTITY);
+                    }
+                });
+            });
+            if locked {
+                ui.label(
+                    RichText::new(if self.is_recording() {
+                        "Orientation is locked while recording."
+                    } else {
+                        "Orientation is locked while Board Scan tiles exist."
+                    })
+                    .size(10.0)
+                    .color(p.warning),
+                );
+            }
+        });
     }
 
     /// Live focus/sharpness helper (Electroscope-style): 20-sample history

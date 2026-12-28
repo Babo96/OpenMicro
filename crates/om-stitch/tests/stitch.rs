@@ -756,3 +756,79 @@ fn canvas_too_large_guard_and_invalid_images() {
     assert_eq!(empty.tile_count(), 0);
     assert!(matches!(empty.render(), Err(StitchError::NoTiles)));
 }
+
+// ---------------------------------------------------------------------------
+// Duplicate frames + moving-board-on-static-background handling
+// ---------------------------------------------------------------------------
+
+#[test]
+fn duplicate_frame_is_rejected_as_no_movement() {
+    let board = generate_pcb(1200, 900, 0xABCD);
+    let tile = crop_tile(&board, 600.0, 450.0, 640, 480, 0.0, 1.0, 1.0);
+    let mut s = StitchSession::new(StitchConfig::default());
+    let first = s.add_tile(tile.clone()).expect("first tile");
+    assert_eq!(first.index, 0);
+    let err = s.add_tile(tile.clone()).expect_err("duplicate must be rejected");
+    assert!(matches!(err, StitchError::NoMovement), "got {err:?}");
+    assert_eq!(s.tile_count(), 1, "rejected duplicate must not be committed");
+    // Still rejected if the frozen frame is fed a third time.
+    assert!(matches!(s.add_tile(tile), Err(StitchError::NoMovement)));
+    assert_eq!(s.tile_count(), 1);
+}
+
+#[test]
+fn moving_board_on_static_textured_background_aligns_to_the_board() {
+    // Fixed camera framing: a heavily textured desk stays put while the PCB
+    // slides across it. Static background matches are near (0,0); the board
+    // motion is (+80, +30). The stitcher must follow the board, not the desk.
+    let desk = smooth_texture(1280, 720, 7);
+    let mut desk_rgba = desk.rgba.clone();
+    // Add plenty of high-contrast static texture (checker patches) to the desk.
+    let mut seed = 0x1234_5678u64;
+    let mut rand = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as u32
+    };
+    for _ in 0..90 {
+        let x = (rand() % 1210) as usize;
+        let y = (rand() % 650) as usize;
+        for dy in 0..34 {
+            for dx in 0..34 {
+                let idx = ((y + dy) * 1280 + (x + dx)) * 4;
+                let on = ((dx / 5) + (dy / 5)) % 2 == 0;
+                let v = if on { 240u8 } else { 12u8 };
+                desk_rgba[idx] = v;
+                desk_rgba[idx + 1] = v;
+                desk_rgba[idx + 2] = v;
+            }
+        }
+    }
+    let board = generate_pcb(1500, 1100, 0xB0A2D);
+    let (tile_w, tile_h) = (640u32, 480u32);
+    let board_tile = crop_tile(&board, 720.0, 520.0, tile_w, tile_h, 0.0, 1.0, 1.0);
+
+    let scene = |bx: usize, by: usize| -> RgbaImage {
+        let mut out = desk_rgba.clone();
+        for y in 0..tile_h as usize {
+            for x in 0..tile_w as usize {
+                let si = (y * tile_w as usize + x) * 4;
+                let di = ((by + y) * 1280 + (bx + x)) * 4;
+                out[di..di + 4].copy_from_slice(&board_tile.rgba[si..si + 4]);
+            }
+        }
+        RgbaImage::new(1280, 720, out).unwrap()
+    };
+
+    let mut s = StitchSession::new(StitchConfig::default());
+    s.add_tile(scene(260, 120)).expect("first scene");
+    let p = s.add_tile(scene(340, 150)).expect("second scene should stitch");
+    let (tx, ty) = p.translation_px;
+    assert!(
+        (tx + 80.0).abs() < 4.0 && (ty + 30.0).abs() < 4.0,
+        "expected board motion (-80,-30), got ({tx:.1},{ty:.1}) with {p:?}"
+    );
+    assert!(p.inliers >= 12, "inliers {}", p.inliers);
+    let (cw, ch) = s.canvas_size();
+    assert!(cw >= 1340 && cw <= 1380, "canvas width {cw}");
+    assert!(ch >= 735 && ch <= 765, "canvas height {ch}");
+}

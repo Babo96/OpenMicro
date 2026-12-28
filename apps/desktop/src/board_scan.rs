@@ -70,7 +70,10 @@ const AUTO_THUMB_SIDE: u32 = 32;
 pub fn friendly_stitch_error(e: &StitchError) -> String {
     match e {
         StitchError::NoOverlap | StitchError::Unreliable { .. } => {
-            "No overlap found — move the board so it overlaps the previous tile (~30–50%).".into()
+            "No overlap found — move the board so it overlaps the previous tile (~30–50%) and shows new area. If the background is fixed while only the board moves, make the board fill more of the frame.".into()
+        }
+        StitchError::NoMovement => {
+            "No movement detected — this view is the same as the previous tile. Move the board (or pan the camera) to a new overlapping area (~30–50%) and capture again. If the camera is frozen, press Space to unfreeze.".into()
         }
         StitchError::TooFewFeatures(_) => {
             "Not enough texture/detail to match — add light or overlap more of the board.".into()
@@ -1581,6 +1584,8 @@ mod tests {
         .contains("No overlap found"));
         assert!(msg(StitchError::TooFewFeatures("x".into())).contains("texture"));
         assert!(msg(StitchError::TooMuchRotationOrScale).contains("rotation"));
+        let nomove = msg(StitchError::NoMovement);
+        assert!(nomove.contains("No movement detected") && nomove.contains("frozen"));
         let canvas = msg(StitchError::CanvasTooLarge { w: 9000, h: 9000 });
         assert!(canvas.contains("9000×9000") && canvas.contains("size limit"));
         assert!(msg(StitchError::NoTiles).contains("No tiles"));

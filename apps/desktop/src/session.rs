@@ -11,6 +11,7 @@ use om_camera::FakeBackend;
 use om_core::camera::{CameraBackend, CameraDevice, CameraInfo, StreamFormat, VideoFormat};
 use om_core::controls::{Control, ControlValue};
 use om_core::frame::{Frame, PixelFormat};
+use om_core::orientation::ImageOrientation;
 use om_encode::{EncodeError, RecorderInfo, RecordingSummary, VideoRecorder};
 use om_image::{apply_adjustments, decode_frame, ImageAdjustments};
 
@@ -74,6 +75,11 @@ pub struct CameraSession {
     uvc: Option<om_ctrl::UvcControlTransport>,
     /// Software adjustments applied to every decoded frame.
     pub adjustments: ImageAdjustments,
+    /// Camera rotation / mirroring applied after adjustments to every frame
+    /// (live view, snapshots, metrics and recording all see the oriented image).
+    pub orientation: ImageOrientation,
+    /// Raw decoded frame dimensions before orientation (last good frame).
+    pub last_raw_dims: Option<(u32, u32)>,
     rx: Option<Receiver<Frame>>,
 
     /// Pixel format of the newest raw frame from the backend (for diagnostics).
@@ -190,6 +196,8 @@ impl CameraSession {
             control_routes: Vec::new(),
             uvc: None,
             adjustments: ImageAdjustments::default(),
+            orientation: ImageOrientation::IDENTITY,
+            last_raw_dims: None,
             rx: None,
             latest: None,
             displayed: None,
@@ -481,6 +489,7 @@ impl CameraSession {
     }
 
     fn clear_frames(&mut self) {
+        self.last_raw_dims = None;
         self.latest = None;
         self.last_raw_format = None;
         self.last_decode_error_at = None;
@@ -517,8 +526,9 @@ impl CameraSession {
             self.fps_window_count = self.fps_window_count.saturating_add(drained);
             self.last_frame_at = Some(now);
             self.last_raw_format = Some(raw.format);
-            match process_raw_frame(&raw, &self.adjustments) {
-                Ok(frame) => {
+            match process_raw_frame(&raw, &self.adjustments, self.orientation) {
+                Ok((frame, raw_dims)) => {
+                    self.last_raw_dims = Some(raw_dims);
                     // Feed the processed frame the user sees into the active
                     // recording (paced to the configured fps).
                     self.push_recording_frame(&frame, now);
@@ -799,6 +809,20 @@ impl CameraSession {
             .unwrap_or_else(recording::recordings_dir)
     }
 
+    /// Set the camera orientation (rotation in 90° steps + mirroring). Takes
+    /// effect on the next processed frame; objects stored in image coordinates
+    /// must be transformed by the caller (see `OpenMicroApp::set_orientation`).
+    pub fn set_orientation(&mut self, orientation: ImageOrientation) {
+        self.orientation = orientation.normalized();
+    }
+
+    /// Raw decoded frame dimensions (before orientation), or the configured
+    /// stream size if no frame has been decoded yet.
+    pub fn raw_dims(&self) -> Option<(u32, u32)> {
+        self.last_raw_dims
+            .or_else(|| self.stream.as_ref().map(|s| (s.width, s.height)))
+    }
+
     /// Start recording the processed live frames to an MP4 under
     /// `~/Pictures/OpenMicro/recordings/rec_<UTC>.mp4`.
     ///
@@ -818,7 +842,8 @@ impl CameraSession {
                 self.status.label()
             ));
         }
-        let config = opts.to_config(stream.width, stream.height, stream.fps)?;
+        let (rec_w, rec_h) = self.orientation.output_size(stream.width, stream.height);
+        let config = opts.to_config(rec_w, rec_h, stream.fps)?;
         let dir = self.recording_output_dir();
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
@@ -1024,18 +1049,30 @@ fn describe_start_error(
 }
 
 /// Decode a raw backend frame into RGBA8 and apply the software adjustments.
-fn process_raw_frame(raw: &Frame, adjustments: &ImageAdjustments) -> Result<Frame, String> {
+fn process_raw_frame(
+    raw: &Frame,
+    adjustments: &ImageAdjustments,
+    orientation: ImageOrientation,
+) -> Result<(Frame, (u32, u32)), String> {
     let mut decoded = decode_frame(raw).map_err(|e| e.to_string())?;
     apply_adjustments(&mut decoded, adjustments);
-    Ok(Frame::new(
+    let raw_dims = (decoded.width, decoded.height);
+    let (width, height, rgba) = if orientation.is_identity() {
+        (decoded.width, decoded.height, decoded.rgba)
+    } else {
+        let (buf, w, h) = orientation.apply_rgba(decoded.width, decoded.height, &decoded.rgba);
+        (w, h, buf)
+    };
+    let frame = Frame::new(
         raw.camera_id.clone(),
         raw.seq,
         raw.timestamp_ns,
-        decoded.width,
-        decoded.height,
+        width,
+        height,
         PixelFormat::Rgba8,
-        bytes::Bytes::from(decoded.rgba),
-    ))
+        bytes::Bytes::from(rgba),
+    );
+    Ok((frame, raw_dims))
 }
 
 impl Drop for CameraSession {
@@ -1115,7 +1152,7 @@ mod tests {
             255u8, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
         ];
         let raw = rgba_frame(1, pixels);
-        let out = process_raw_frame(&raw, &ImageAdjustments::default()).expect("decode ok");
+        let out = process_raw_frame(&raw, &ImageAdjustments::default(), ImageOrientation::IDENTITY).expect("decode ok").0;
         assert_eq!(out.format, PixelFormat::Rgba8);
         assert_eq!((out.width, out.height), (2, 2));
         assert_eq!(out.seq, 1);
@@ -1136,7 +1173,7 @@ mod tests {
             sharpness: 30.0,
             ..Default::default()
         };
-        let out = process_raw_frame(&raw, &adj).expect("decode ok");
+        let out = process_raw_frame(&raw, &adj, ImageOrientation::IDENTITY).expect("decode ok").0;
         assert_eq!(out.format, PixelFormat::Rgba8);
         assert_eq!(out.data.len(), 16);
         assert_ne!(&out.data[..], &pixels);
@@ -1145,7 +1182,7 @@ mod tests {
 
         // Grayscale collapses every channel to the same luma value.
         let gray = ImageAdjustments { grayscale: true, ..Default::default() };
-        let out = process_raw_frame(&raw, &gray).expect("decode ok");
+        let out = process_raw_frame(&raw, &gray, ImageOrientation::IDENTITY).expect("decode ok").0;
         assert!(out.data.chunks_exact(4).all(|px| px[0] == px[1] && px[1] == px[2]));
     }
 
@@ -1154,7 +1191,7 @@ mod tests {
         // 2x2 NV12: 4 luma bytes then interleaved UV.
         let nv12 = vec![16u8, 235, 100, 150, 128, 128];
         let raw = Frame::new("raw", 3, 0, 2, 2, PixelFormat::Nv12, nv12);
-        let out = process_raw_frame(&raw, &ImageAdjustments::default()).expect("nv12 decode ok");
+        let out = process_raw_frame(&raw, &ImageAdjustments::default(), ImageOrientation::IDENTITY).expect("nv12 decode ok").0;
         assert_eq!(out.format, PixelFormat::Rgba8);
         assert_eq!(out.data.len(), 16);
         assert!(out.data.chunks_exact(4).all(|px| px[3] == 255));
@@ -1170,7 +1207,7 @@ mod tests {
             [10, 20, 30, 255, 200, 100, 50, 255, 0, 0, 0, 255, 255, 255, 255, 255],
         );
         let adj = ImageAdjustments { invert: true, ..Default::default() };
-        let frame = process_raw_frame(&raw, &adj).expect("decode ok");
+        let frame = process_raw_frame(&raw, &adj, ImageOrientation::IDENTITY).expect("decode ok").0;
         let path = CameraSession::save_snap(&frame, &dir).expect("processed snap should save");
         let img = image::open(&path).expect("png decodes");
         assert_eq!((img.width(), img.height()), (2, 2));

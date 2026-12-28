@@ -6,6 +6,7 @@ pub mod camera;
 pub mod controls;
 pub mod error;
 pub mod frame;
+pub mod orientation;
 
 pub use camera::{CameraBackend, CameraDevice, CameraInfo, FrameSink, StreamFormat, VideoFormat};
 pub use controls::{
@@ -13,3 +14,4 @@ pub use controls::{
 };
 pub use error::{CoreError, CoreResult};
 pub use frame::{Frame, PixelFormat};
+pub use orientation::ImageOrientation;

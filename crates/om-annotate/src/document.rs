@@ -647,3 +647,199 @@ pub(crate) fn csv_escape(field: &str) -> String {
         field.to_string()
     }
 }
+
+// ---------------------------------------------------------------------------
+// Geometry transforms (camera rotation / mirroring)
+
+impl AnnotationDocument {
+    /// Apply an axis-aligned coordinate transform to every annotation in the
+    /// document *and* in the undo/redo history, so existing marks stay anchored
+    /// to the same image content after the image geometry changes (camera
+    /// rotation or mirroring).
+    ///
+    /// `map` transforms a point in image pixel coordinates. `swaps_axes` must be
+    /// true when the transform swaps x and y (90°/270° rotation) so ellipse
+    /// radii are swapped accordingly.
+    pub fn transform_geometry(
+        &mut self,
+        map: &dyn Fn([f32; 2]) -> [f32; 2],
+        swaps_axes: bool,
+    ) {
+        transform_layers(&mut self.layers, map, swaps_axes);
+        for st in self
+            .undo_stack
+            .iter_mut()
+            .chain(self.redo_stack.iter_mut())
+        {
+            transform_layers(&mut st.layers, map, swaps_axes);
+        }
+    }
+}
+
+fn transform_layers(
+    layers: &mut [AnnotationLayer],
+    map: &dyn Fn([f32; 2]) -> [f32; 2],
+    swaps_axes: bool,
+) {
+    for layer in layers {
+        for ann in &mut layer.annotations {
+            transform_kind(&mut ann.kind, map, swaps_axes);
+        }
+    }
+}
+
+fn vector_map(map: &dyn Fn([f32; 2]) -> [f32; 2], v: [f32; 2]) -> [f32; 2] {
+    let origin = map([0.0, 0.0]);
+    let p = map(v);
+    [p[0] - origin[0], p[1] - origin[1]]
+}
+
+fn transform_rect(map: &dyn Fn([f32; 2]) -> [f32; 2], r: [f32; 4]) -> [f32; 4] {
+    let [x, y, w, h] = r;
+    let corners = [
+        map([x, y]),
+        map([x + w, y]),
+        map([x, y + h]),
+        map([x + w, y + h]),
+    ];
+    let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+    let max_x = corners
+        .iter()
+        .map(|p| p[0])
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+    let max_y = corners
+        .iter()
+        .map(|p| p[1])
+        .fold(f32::NEG_INFINITY, f32::max);
+    [min_x, min_y, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0)]
+}
+
+fn transform_kind(
+    kind: &mut AnnotationKind,
+    map: &dyn Fn([f32; 2]) -> [f32; 2],
+    swaps_axes: bool,
+) {
+    match kind {
+        AnnotationKind::Callout {
+            anchor,
+            label_offset,
+        } => {
+            *anchor = map(*anchor);
+            *label_offset = vector_map(map, *label_offset);
+        }
+        AnnotationKind::Text { pos } => *pos = map(*pos),
+        AnnotationKind::HighlightRect { rect } => *rect = transform_rect(map, *rect),
+        AnnotationKind::HighlightEllipse { center, radii } => {
+            *center = map(*center);
+            if swaps_axes {
+                *radii = [radii[1], radii[0]];
+            }
+        }
+        AnnotationKind::Arrow { from, to } => {
+            *from = map(*from);
+            *to = map(*to);
+        }
+        AnnotationKind::Pin { pos } => *pos = map(*pos),
+        AnnotationKind::Trace { points } => {
+            for p in points.iter_mut() {
+                *p = map(*p);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod geometry_transform_tests {
+    use super::*;
+
+    fn rot90_cw_100x50(p: [f32; 2]) -> [f32; 2] {
+        // 100x50 image rotated 90° clockwise -> 50x100 image.
+        [50.0 - p[1], p[0]]
+    }
+
+    #[test]
+    fn transform_geometry_maps_all_kinds_and_undo_history() {
+        let mut doc = AnnotationDocument::new();
+        let c1 = doc.add_callout([10.0, 20.0], "first", [5.0, 0.0]);
+        let c2 = doc.add_callout([30.0, 40.0], "second", [0.0, -4.0]);
+        let rect = doc.add_highlight_rect([10.0, 20.0, 30.0, 10.0]);
+        let ell = doc.add_highlight_ellipse([25.0, 25.0], [4.0, 2.0]);
+        let arrow = doc.add_arrow([0.0, 0.0], [10.0, 0.0]);
+        let pin = doc.add_pin([12.0, 34.0]);
+        let trace = doc.add_trace(vec![[0.0, 0.0], [10.0, 0.0], [10.0, 5.0]]);
+        let text = doc.add_text([7.0, 8.0], "label");
+
+        doc.transform_geometry(&rot90_cw_100x50, true);
+
+        match &doc.annotation(c1).unwrap().kind {
+            AnnotationKind::Callout { anchor, label_offset } => {
+                assert!((anchor[0] - 30.0).abs() < 1e-4 && (anchor[1] - 10.0).abs() < 1e-4);
+                assert!(label_offset[0].abs() < 1e-4 && (label_offset[1] - 5.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(c2).unwrap().kind {
+            AnnotationKind::Callout { anchor, label_offset } => {
+                assert!((anchor[0] - 10.0).abs() < 1e-4 && (anchor[1] - 30.0).abs() < 1e-4);
+                assert!((label_offset[0] - 4.0).abs() < 1e-4 && label_offset[1].abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(rect).unwrap().kind {
+            AnnotationKind::HighlightRect { rect } => {
+                assert!((rect[0] - 20.0).abs() < 1e-4 && (rect[1] - 10.0).abs() < 1e-4);
+                assert!((rect[2] - 10.0).abs() < 1e-4 && (rect[3] - 30.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(ell).unwrap().kind {
+            AnnotationKind::HighlightEllipse { center, radii } => {
+                assert!((center[0] - 25.0).abs() < 1e-4 && (center[1] - 25.0).abs() < 1e-4);
+                assert!((radii[0] - 2.0).abs() < 1e-4 && (radii[1] - 4.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(arrow).unwrap().kind {
+            AnnotationKind::Arrow { from, to } => {
+                assert!((from[0] - 50.0).abs() < 1e-4 && from[1].abs() < 1e-4);
+                assert!((to[0] - 50.0).abs() < 1e-4 && (to[1] - 10.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(pin).unwrap().kind {
+            AnnotationKind::Pin { pos } => {
+                assert!((pos[0] - 16.0).abs() < 1e-4 && (pos[1] - 12.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(trace).unwrap().kind {
+            AnnotationKind::Trace { points } => {
+                assert_eq!(points.len(), 3);
+                assert!((points[2][0] - 45.0).abs() < 1e-4 && (points[2][1] - 10.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.annotation(text).unwrap().kind {
+            AnnotationKind::Text { pos } => {
+                assert!((pos[0] - 42.0).abs() < 1e-4 && (pos[1] - 7.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Undo history was transformed too: undoing back to the state before c2
+        // was added must keep c1 at its transformed position.
+        let mut steps = 0;
+        while doc.annotation(c2).is_some() && doc.undo() {
+            steps += 1;
+            assert!(steps < 20, "undo did not reach the pre-c2 state");
+        }
+        assert!(doc.annotation(c2).is_none());
+        match &doc.annotation(c1).unwrap().kind {
+            AnnotationKind::Callout { anchor, .. } => {
+                assert!((anchor[0] - 30.0).abs() < 1e-4 && (anchor[1] - 10.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

@@ -38,6 +38,9 @@ pub(crate) enum FeatureReject {
         inliers: usize,
     },
     TooMuchRotationOrScale,
+    /// The best model maps the new view onto the reference almost identically
+    /// (duplicate frame / frozen camera / only a static background matched).
+    NoMovement,
 }
 
 /// Hamming distance between two 256-bit descriptors.
@@ -363,14 +366,68 @@ pub(crate) fn align_features(
             matches: matches.len(),
         });
     }
-    let Some(res) = ransac_similarity(&matches, cfg) else {
+
+    // Matches whose two keypoints are at (almost) the same coordinates are a
+    // static background: the camera did not move between captures, only the
+    // board did. A plain RANSAC over all matches can then be won by the static
+    // background (identity transform), which would stack the tile on top of the
+    // previous one. Analyse the non-static subset separately and prefer its
+    // model when the all-matches model is essentially static (or absent).
+    const STATIC_MATCH_EPS: f64 = 2.5; // working pixels
+    let is_static_match = |m: &Match| -> bool {
+        let dx = m.p.0 - m.q.0;
+        let dy = m.p.1 - m.q.1;
+        dx * dx + dy * dy <= STATIC_MATCH_EPS * STATIC_MATCH_EPS
+    };
+    let moving_matches: Vec<Match> = matches.iter().copied().filter(|m| !is_static_match(m)).collect();
+    let moving_frac = moving_matches.len() as f32 / matches.len().max(1) as f32;
+
+    let all_res = ransac_similarity(&matches, cfg);
+    let moving_res = if moving_matches.len() >= min_matches && moving_frac >= 0.05 {
+        ransac_similarity(&moving_matches, cfg)
+    } else {
+        None
+    };
+
+    let shift_of = |r: &RansacResult| -> f64 { (r.sim.tx * r.sim.tx + r.sim.ty * r.sim.ty).sqrt() };
+    let is_small_motion = |r: &RansacResult| -> bool {
+        // "Static background" magnitude in working pixels / degrees.
+        shift_of(r) < 6.0 && r.sim.theta.abs() < 1.0_f64.to_radians()
+    };
+
+    // Pick the model: the moving-subset model when the all-matches model is
+    // missing or looks like static background and the moving model is viable;
+    // otherwise the all-matches model.
+    let mut chosen: Option<(RansacResult, usize)> = None;
+    if let Some(mr) = moving_res {
+        let m_inl = mr.inliers.len();
+        let m_ratio = m_inl as f32 / moving_matches.len().max(1) as f32;
+        let m_ok = m_inl >= cfg.min_inliers
+            && m_ratio >= cfg.min_inlier_ratio
+            && mr.rms <= 3.0
+            && !is_small_motion(&mr);
+        let all_is_background = match &all_res {
+            None => true,
+            Some(ar) => is_small_motion(ar),
+        };
+        if m_ok && all_is_background {
+            chosen = Some((mr, moving_matches.len()));
+        }
+    }
+    if chosen.is_none() {
+        if let Some(ar) = all_res {
+            chosen = Some((ar, matches.len()));
+        }
+    }
+    let Some((res, denom)) = chosen else {
         return Err(FeatureReject::Unreliable {
             confidence: 0.0,
             inliers: 0,
         });
     };
+
     let inliers = res.inliers.len();
-    let ratio = inliers as f32 / matches.len() as f32;
+    let ratio = inliers as f32 / denom.max(1) as f32;
     let confidence = feature_confidence(ratio, inliers);
     if inliers < cfg.min_inliers || ratio < cfg.min_inlier_ratio || res.rms > 3.0 {
         return Err(FeatureReject::Unreliable {
@@ -386,6 +443,12 @@ pub(crate) fn align_features(
         || scale_dev > cfg.max_scale_deviation as f64 + 0.01
     {
         return Err(FeatureReject::TooMuchRotationOrScale);
+    }
+    // Duplicate view: essentially identity transform (frozen frame, camera not
+    // moved, or only a static background matched). Reject instead of stacking
+    // the same picture on top of the previous tile.
+    if shift_of(&res) < 1.2 && rot.abs() < 0.25 && scale_dev < 0.006 {
+        return Err(FeatureReject::NoMovement);
     }
     Ok(FeatureModel {
         sim: res.sim,

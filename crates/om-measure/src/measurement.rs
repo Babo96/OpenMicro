@@ -667,3 +667,76 @@ fn csv_escape(field: &str) -> String {
         field.to_string()
     }
 }
+
+impl MeasurementDocument {
+    /// Apply a coordinate transform to every measurement's geometry (e.g.
+    /// camera rotation/mirroring). Lengths and angles are invariant under the
+    /// rotations/mirrors this app produces, so measured values are unchanged.
+    pub fn transform_geometry(&mut self, map: &dyn Fn([f32; 2]) -> [f32; 2]) {
+        for m in self.measurements.iter_mut() {
+            match &mut m.kind {
+                MeasurementKind::Distance { p1, p2 }
+                | MeasurementKind::Width { p1, p2 }
+                | MeasurementKind::Diameter { p1, p2 }
+                | MeasurementKind::LineProfile { p1, p2 } => {
+                    *p1 = map(*p1);
+                    *p2 = map(*p2);
+                }
+                MeasurementKind::Angle { p1, vertex, p2 } => {
+                    *p1 = map(*p1);
+                    *vertex = map(*vertex);
+                    *p2 = map(*p2);
+                }
+                MeasurementKind::Point { p } => {
+                    *p = map(*p);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod geometry_transform_tests {
+    use super::*;
+
+    fn rot90_cw_100x50(p: [f32; 2]) -> [f32; 2] {
+        [50.0 - p[1], p[0]]
+    }
+
+    #[test]
+    fn transform_geometry_moves_points_and_preserves_values() {
+        let mut doc = MeasurementDocument::with_calibration(Calibration::new(10.0, None).unwrap());
+        let d = doc.add_distance([0.0, 0.0], [30.0, 40.0]);
+        let a = doc.add_angle([10.0, 0.0], [0.0, 0.0], [0.0, 10.0]);
+        let p = doc.add_point([12.0, 34.0]);
+        let before: Vec<f64> = doc.evaluate_all().iter().map(|e| e.value_native).collect();
+
+        doc.transform_geometry(&rot90_cw_100x50);
+
+        let after: Vec<f64> = doc.evaluate_all().iter().map(|e| e.value_native).collect();
+        for (b, a) in before.iter().zip(after.iter()) {
+            assert!((b - a).abs() < 1e-6, "value changed under rotation: {b} -> {a}");
+        }
+        match &doc.get(d).unwrap().kind {
+            MeasurementKind::Distance { p1, p2 } => {
+                assert!((p1[0] - 50.0).abs() < 1e-4 && p1[1].abs() < 1e-4);
+                assert!((p2[0] - 10.0).abs() < 1e-4 && (p2[1] - 30.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.get(a).unwrap().kind {
+            MeasurementKind::Angle { p1, vertex, p2 } => {
+                assert!((p1[0] - 50.0).abs() < 1e-4 && (p1[1] - 10.0).abs() < 1e-4);
+                assert!((vertex[0] - 50.0).abs() < 1e-4 && vertex[1].abs() < 1e-4);
+                assert!((p2[0] - 40.0).abs() < 1e-4 && p2[1].abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &doc.get(p).unwrap().kind {
+            MeasurementKind::Point { p } => {
+                assert!((p[0] - 16.0).abs() < 1e-4 && (p[1] - 12.0).abs() < 1e-4);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}

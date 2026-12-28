@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Context, Key, Modifiers, Pos2, Rect, Ui, Vec2};
 use om_core::controls::{ids, ControlValue};
 use om_core::frame::PixelFormat;
+use om_core::orientation::ImageOrientation;
 
 use crate::dock::DockTab;
 use crate::focus_helper::FocusHelper;
@@ -631,6 +632,82 @@ impl OpenMicroApp {
             }
             Err(e) => self.toast(ToastKind::Error, "Control could not be set", Some(e)),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Camera orientation (rotation / mirroring)
+    // -----------------------------------------------------------------------
+
+    /// Apply a new camera orientation (mirror first, then clockwise rotation).
+    /// Existing annotations and measurements are re-mapped into the new image
+    /// coordinate space so they stay anchored to the same image content.
+    /// Blocked while recording or while Board Scan tiles exist (scanned tiles
+    /// are stored as captured).
+    pub fn set_orientation(&mut self, new_orientation: ImageOrientation) {
+        let new_o = new_orientation.normalized();
+        let old_o = self.session.orientation;
+        if new_o == old_o {
+            return;
+        }
+        if self.is_recording() {
+            self.toast(
+                ToastKind::Warning,
+                "Stop recording before changing orientation",
+                None,
+            );
+            return;
+        }
+        if self.board_scan.mode_active
+            || self
+                .board_scan
+                .sides
+                .iter()
+                .any(|s| s.session.tile_count() > 0)
+        {
+            self.toast(
+                ToastKind::Warning,
+                "Exit Board Scan (or reset its tiles) before changing orientation",
+                None,
+            );
+            return;
+        }
+        if let Some((raw_w, raw_h)) = self.session.raw_dims() {
+            let map = |p: [f32; 2]| -> [f32; 2] {
+                let raw = old_o.point_to_raw(p, raw_w, raw_h);
+                new_o.point_to_oriented(raw, raw_w, raw_h)
+            };
+            let swaps = old_o.swaps_axes() != new_o.swaps_axes();
+            self.mark.annotations.transform_geometry(&map, swaps);
+            self.mark.measurements.transform_geometry(&map);
+        }
+        self.session.set_orientation(new_o);
+        // Unfreeze so the newly oriented frame is shown immediately and any
+        // transformed overlay geometry lines up with it.
+        self.frozen = false;
+        self.canvas.fit_requested = true;
+        self.canvas.pan = Vec2::ZERO;
+        self.mark.pending = crate::marking::CanvasPending::None;
+        self.mark.text_entry = None;
+        self.mark.calib_picking = false;
+        self.histogram = None;
+        self.hist_key = None;
+        self.hist_tick = 0;
+        self.focus.reset();
+        self.toast(
+            ToastKind::Info,
+            format!("Orientation: {}", new_o.label()),
+            None,
+        );
+    }
+
+    pub fn toggle_mirror_h(&mut self) {
+        let o = self.session.orientation;
+        self.set_orientation(o.with_mirror_h(!o.mirror_h));
+    }
+
+    pub fn toggle_mirror_v(&mut self) {
+        let o = self.session.orientation;
+        self.set_orientation(o.with_mirror_v(!o.mirror_v));
     }
 
     pub fn open_camera(&mut self, index: usize) {

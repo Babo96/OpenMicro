@@ -204,6 +204,9 @@ impl OpenMicroApp {
         self.show_left = true;
         self.focus_mode = false;
         self.mark.escape();
+        // Scanning needs a live view: a frozen frame would capture the same
+        // picture again (no movement). Entering the mode always unfreezes.
+        self.frozen = false;
         self.board_scan.enter_mode();
         self.toast(
             ToastKind::Info,
@@ -223,6 +226,14 @@ impl OpenMicroApp {
 
     /// Capture the currently displayed frame into the active side.
     pub fn board_scan_capture(&mut self) {
+        if self.frozen {
+            self.toast(
+                ToastKind::Warning,
+                "Camera is frozen",
+                Some("Press Space to unfreeze the live view before capturing a scan tile.".into()),
+            );
+            return;
+        }
         let Some(frame) = self.session.displayed.clone() else {
             self.toast(
                 ToastKind::Warning,

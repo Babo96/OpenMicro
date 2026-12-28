@@ -223,6 +223,10 @@ pub enum StitchError {
     /// A reliable model exceeded `max_rotation_deg` or `max_scale_deviation`.
     #[error("tile rotation or scale exceeds the allowed deviation")]
     TooMuchRotationOrScale,
+    /// The new tile shows the same view as the reference tile (no movement:
+    /// frozen frame, board not moved, or only a static background matched).
+    #[error("no movement detected: the view is identical to the reference tile")]
+    NoMovement,
     /// A transform was non-finite or not invertible.
     #[error("transform is not invertible or not finite")]
     UnsafeTransform,
@@ -667,6 +671,7 @@ impl StitchSession {
         let (w_new, h_new) = (image.width, image.height);
         let (w_ref, h_ref) = (self.tiles[cand].image.width, self.tiles[cand].image.height);
         let mut err: Option<StitchError> = None;
+        let mut no_movement = false;
 
         // --- Primary: feature matching + similarity RANSAC. ---
         match align::align_features(&new_prep.features, &ref_prep.features, cfg) {
@@ -723,10 +728,16 @@ impl StitchSession {
             Err(align::FeatureReject::TooMuchRotationOrScale) => {
                 record_error(&mut err, StitchError::TooMuchRotationOrScale);
             }
+            Err(align::FeatureReject::NoMovement) => {
+                no_movement = true;
+                record_error(&mut err, StitchError::NoMovement);
+            }
         }
 
         // --- Fallback: phase correlation (pure translation). ---
-        if allow_phase {
+        // Skipped for a duplicate view: phase correlation would happily report a
+        // zero shift and stack the tile on top of the previous one.
+        if allow_phase && !no_movement {
             if let Some(pr) = phase::phase_correlation(&ref_prep.gray, &new_prep.gray) {
                 let confidence =
                     pr.ncc.clamp(0.0, 1.0) * ((pr.peak_ratio - 1.0) / 1.5).clamp(0.0, 1.0);
@@ -736,10 +747,17 @@ impl StitchSession {
                     let t_work = math::translation_mat(-pr.shift.0, -pr.shift.1);
                     let t_full = to_full(&t_work, &new_prep.gray, &ref_prep.gray);
                     let overlap = align::overlap_fraction(&t_full, w_new, h_new, w_ref, h_ref);
+                    let shift_mag = pr.shift.0.hypot(pr.shift.1);
                     if math::is_finite(&t_full)
                         && math::invert_affine(&t_full).is_some()
                         && overlap >= cfg.min_overlap_fraction as f64
                     {
+                        if shift_mag < 1.2 && overlap >= 0.985 {
+                            // Static background / duplicate frame: phase found
+                            // (0,0) and the footprints completely coincide.
+                            record_error(&mut err, StitchError::NoMovement);
+                            return Err(err.unwrap_or(StitchError::NoMovement));
+                        }
                         return Ok(Candidate {
                             reference: cand,
                             transform: t_full,
