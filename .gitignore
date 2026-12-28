@@ -23,3 +23,6 @@ tools/camera-probes/uvc_ct_set
 .slim/worktrees/
 .slim/worktrees.json
 # END oh-my-opencode-slim worktrees
+
+# Local packaging output
+/dist/
