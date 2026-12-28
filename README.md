@@ -25,12 +25,16 @@ Implementation in progress (M1/M2). On `main`:
   format switching, snapshot PNG, live histogram, presets, freeze/zoom/pan; M2 marking tools
   (callouts/text/highlights/arrows/pins/traces, layers, undo/redo, CSV exports), calibration wizard,
   calibrated Quick Caliper with tolerance/verdict, measurement sheet; hardware-accelerated recording
-  (Record/F9, REC HUD, codec/acceleration/quality options).
-- **In progress (lane):** `board-scan-ui` — Board Scan panel (front/back tile capture & preview,
-  F7 capture & stitch, undo/reset/export) and two-sided alignment window (auto shape/holes/combined,
-  manual hole-pair picking, overlay preview, export).
-- **Next:** GPU shader preview path, project save/load + reports, edge snap and more measurement
-  tools, replay ring UI, M3 polish.
+  (Record/F9, REC HUD, codec/acceleration/quality options); live focus helper (Electroscope-style
+  meter + peak hold) and camera orientation (rotation 0/90/180/270° + mirror H/V); Board Scan
+  (F7 tile capture & stitching, overlap hint, auto-capture) and two-sided alignment window
+  (auto shape/holes/combined, manual hole-pair picking with per-pane zoom/pan up to 16×, overlay
+  preview, exports); Library (gallery of boards/images/recordings from the configurable library
+  folder, image viewer, two-sided aligned board viewer, "new board from images", board manifests);
+  Save-As dialogs for board sides and alignment exports; persisted Settings (library folder,
+  gear button / ⌘,).
+- **Next:** GPU shader preview path, project save/load + reports, more measurement tools/edge snap,
+  replay ring UI, real Windows/Linux hardware validation, M3 polish.
 
 ## Documents
 
