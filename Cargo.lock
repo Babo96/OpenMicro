@@ -2683,6 +2683,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-trace"
+version = "0.1.0"
+
+[[package]]
 name = "om-uvc"
 version = "0.1.0"
 dependencies = [
