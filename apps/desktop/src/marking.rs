@@ -877,6 +877,9 @@ impl MarkingState {
 
     /// Recompute the Continue hover (Idle Trace tool) from an image point.
     pub fn update_trace_hover(&mut self, p_img: Option<[f32; 2]>, tol_img: f32) {
+        if self.tool == Tool::Trace {
+            self.sync_trace_layer();
+        }
         self.trace_hover = if self.tool == Tool::Trace
             && !matches!(self.pending, CanvasPending::PathOpen { .. })
             && self.text_entry.is_none()
