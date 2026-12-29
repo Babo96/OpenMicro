@@ -41,6 +41,7 @@ mod library_ui;
 mod marking;
 mod marking_canvas;
 mod placeholders;
+mod processing_ui;
 mod recording;
 mod session;
 mod settings;

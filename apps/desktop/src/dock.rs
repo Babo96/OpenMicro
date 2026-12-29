@@ -564,55 +564,11 @@ impl OpenMicroApp {
     }
 
     fn dock_processing(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Operations — coming soon")
-                    .size(11.5)
-                    .strong()
-                    .color(p.text_dim),
-            );
-            ui.label(
-                RichText::new("Choosing one will turn the right inspector into its operator panel.")
-                    .size(10.5)
-                    .color(p.text_faint),
-            );
-        });
-        ui.add_space(4.0);
-        let ops: [(&str, &str); 8] = [
-            ("EDF", "Focus stacking — sharp composite from a focus sweep"),
-            ("Stitch", "Panorama — merge overlapping board tiles"),
-            ("HDR", "Exposure fusion — tame glare on solder and metal"),
-            ("Denoise", "Edge-preserving noise reduction"),
-            ("Sharpen", "Unsharp mask / deconvolution"),
-            ("Segmentation & Count", "OTSU, watershed and colour masks with counts"),
-            ("Line Profile", "Intensity cross-section for width measurement"),
-            ("Pseudo Color", "False-colour mapping for inspection"),
-        ];
         ScrollArea::vertical()
             .id_salt("om_dock_processing")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    for (name, desc) in ops {
-                        Frame::new()
-                            .fill(p.raised)
-                            .stroke(Stroke::new(1.0, p.line_soft))
-                            .corner_radius(6)
-                            .inner_margin(Margin::symmetric(10, 8))
-                            .show(ui, |ui| {
-                                ui.set_width(196.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(name).size(12.0).strong().color(p.text));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        theme::chip(ui, "soon", p.text_faint, p.hover);
-                                    });
-                                });
-                                ui.label(RichText::new(desc).size(10.5).color(p.text_faint));
-                            });
-                    }
-                });
+                self.ui_processing_tools(ui);
             });
     }
 

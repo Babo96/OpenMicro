@@ -497,27 +497,6 @@ impl Histogram {
 // Miscellaneous
 // ---------------------------------------------------------------------------
 
-/// Greyed-out sample slider for software controls that are not wired up yet.
-pub fn disabled_slider_row(ui: &mut Ui, p: &Palette, label: &str, value_pct: f32) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.5).color(p.text_dim));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            theme::chip(ui, "soon", p.text_faint, p.hover);
-            theme::chip(ui, "SW", p.text_dim, p.raised);
-        });
-    });
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
-    let track = Rect::from_min_max(
-        pos2(rect.left(), rect.center().y - 2.0),
-        pos2(rect.right(), rect.center().y + 2.0),
-    );
-    ui.painter()
-        .rect_filled(track, CornerRadius::same(2), p.line_soft);
-    let x = track.left() + track.width() * value_pct.clamp(0.0, 1.0);
-    ui.painter().circle_filled(pos2(x, rect.center().y), 5.0, p.line);
-    ui.add_space(4.0);
-}
-
 /// Dashed line helper (used for live calipers on the canvas).
 pub fn dashed_line(painter: &Painter, a: Pos2, b: Pos2, dash: f32, gap: f32, stroke: Stroke) {
     let total = a.distance(b);

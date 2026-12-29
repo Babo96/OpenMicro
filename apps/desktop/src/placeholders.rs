@@ -7,7 +7,6 @@ use eframe::egui::{self, vec2, Align, Layout, RichText, Sense, Ui};
 use crate::app::OpenMicroApp;
 use crate::icons::{self, Icon};
 use crate::theme;
-use crate::widgets;
 
 impl OpenMicroApp {
     /// Layers rail tab: background plate, marking layers and measurement count.
@@ -164,65 +163,10 @@ impl OpenMicroApp {
     }
 
     /// Right inspector in the Analysis workspace: preview of an EDF operator panel.
+    /// Right inspector in the Analysis workspace: the processing tools
+    /// (implemented operations open their workflows; planned ones are marked).
     pub fn ui_process_placeholder(&mut self, ui: &mut Ui) {
-        let p = self.palette();
-        ui.add_space(4.0);
-        theme::section_label(ui, &p, "Operator");
         ui.add_space(2.0);
-        theme::card(&p).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("EDF").size(13.0).strong().color(p.text));
-                ui.label(
-                    RichText::new("Extended Depth of Field")
-                        .size(11.0)
-                        .color(p.text_dim),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    theme::chip(ui, "soon", p.text_faint, p.hover);
-                });
-            });
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Focus stacking: merge frames taken at different focus distances into one sharp composite. The operator panel becomes live with the om-image staging milestone.")
-                    .size(11.0)
-                    .color(p.text_faint),
-            );
-        });
-        ui.add_space(12.0);
-        theme::section_label(ui, &p, "Inputs");
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Frames").size(11.5).color(p.text_dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("12 frames (placeholder)").size(11.0).monospace().color(p.text_faint));
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Method").size(11.5).color(p.text_dim));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Depth map · pyramid").size(11.0).monospace().color(p.text_faint));
-            });
-        });
-        ui.add_space(12.0);
-        theme::section_label(ui, &p, "Parameters");
-        ui.add_space(2.0);
-        widgets::disabled_slider_row(ui, &p, "Alignment", 0.8);
-        widgets::disabled_slider_row(ui, &p, "Depth contrast", 0.55);
-        widgets::disabled_slider_row(ui, &p, "Edge feather", 0.3);
-        ui.add_space(12.0);
-        let w = (ui.available_width() - 12.0) / 3.0;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
-            let _ = widgets::action_button(ui, &p, Icon::Play, "Preview", None, false, false, false, w);
-            let _ = widgets::action_button(ui, &p, Icon::Close, "Cancel", None, false, true, false, w);
-            let _ = widgets::action_button(ui, &p, Icon::Check, "Apply", None, false, false, false, w);
-        });
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("Analysis mode is a placeholder workspace: Library on the left, active operator here, live preview on the canvas.")
-                .size(11.0)
-                .color(p.text_faint),
-        );
+        self.ui_processing_tools(ui);
     }
 }

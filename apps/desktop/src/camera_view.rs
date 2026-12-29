@@ -390,7 +390,7 @@ impl OpenMicroApp {
             paint_badge(
                 &painter,
                 pos2(rect.center().x, rect.top() + 24.0),
-                "ANALYSIS PREVIEW · operators arrive in M2",
+                "ANALYSIS · live preview · Library left · Process right",
                 overlay::MEASUREMENT,
                 alpha(CHIP_BG, 235),
                 Some(alpha(overlay::MEASUREMENT, 130)),
