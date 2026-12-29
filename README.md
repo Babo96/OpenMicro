@@ -68,6 +68,9 @@ searchable library of everything you captured.
   **Settings**, gear button / `⌘,` · `Ctrl+,`).
 - **Board viewer** — Front / Back / Aligned, zoom & pan, alignment info, re-open *Align sides…*.
 - **Image viewer**, **new board from two existing images**, replace a board side image.
+- **Marking on still images & boards** — the same callout / text / highlight / arrow / pin / trace tools,
+  layers, undo/redo, selected-object editing and CSV log work on opened pictures and on each board
+  view (Front / Back / Aligned); annotations are saved automatically as sidecar JSON files.
 - Background thumbnail loading, filters, instant refresh when captures/boards are saved.
 
 ### Workflow
