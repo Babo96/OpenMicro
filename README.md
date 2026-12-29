@@ -38,7 +38,11 @@ searchable library of everything you captured.
 
 ### Marking & measuring
 - **Marking tools** — numbered callouts (`N`), text (`T`), highlight boxes (`B`), arrows (`A`), pins (`P`),
-  freehand traces (`G`), select/delete (`V`, Del), layers, undo/redo, CSV marking log.
+  path traces (`G`), select/delete (`V`, Del), layers, undo/redo, CSV marking log.
+- **PCB path tracing (`G`)** — click-to-click straight segments snapped to **45°** by default
+  (`Q` cycles 45° / 90° / Free; hold **Shift** for a free angle), live angle + length readout.
+  Each new path cycles a **different ink color** (six-swatch picker; recolor selected paths).
+  Hover a trace endpoint to **continue** it in place (`Alt` starts a new path there).
 - **Calibrated measuring** — two-point calibration from pin pitches (2.54 / 1.27 / 0.5 mm) or a
   known length; units mm / µm / mil / inch.
 - **Quick Caliper (`M`)** — Distance / Width / Diameter in two clicks, pinned calipers, midpoint HUD.
@@ -68,7 +72,7 @@ searchable library of everything you captured.
   **Settings**, gear button / `⌘,` · `Ctrl+,`).
 - **Board viewer** — Front / Back / Aligned, zoom & pan, alignment info, re-open *Align sides…*.
 - **Image viewer**, **new board from two existing images**, replace a board side image.
-- **Marking on still images & boards** — the same callout / text / highlight / arrow / pin / trace tools,
+- **Marking on still images & boards** — the same callout / text / highlight / arrow / pin / path-trace tools,
   layers, undo/redo, selected-object editing and CSV log work on opened pictures and on each board
   view (Front / Back / Aligned); annotations are saved automatically as sidecar JSON files.
 - Background thumbnail loading, filters, instant refresh when captures/boards are saved.
@@ -180,7 +184,7 @@ cargo build --release -p openmicro
 | `V` | Select tool | `N` | Callout (numbered) |
 | `T` | Text | `B` | Highlight box |
 | `A` | Arrow | `P` | Pin |
-| `G` | Freehand trace | `M` | Quick Caliper |
+| `G` | Path trace (click points, `Q` cycles 45°/90°/Free) | `M` | Quick Caliper |
 | `K` | Pin / unpin caliper | `C` | Calibration window |
 | `Delete` / `Backspace` | Delete selection | `Esc` | Cancel / close / back |
 | `⌘/Ctrl + Z` | Undo | `⇧⌘/Ctrl + Z` | Redo |
