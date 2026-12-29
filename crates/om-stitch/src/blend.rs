@@ -1,8 +1,40 @@
-//! Mosaic canvas bounds, inverse-mapped bilinear compositing with feather
-//! weights (or hard overwrite), and preview downsampling.
+//! Mosaic canvas bounds, inverse-mapped bilinear compositing with
+//! center+sharpness weighted feathering (or hard overwrite), and preview
+//! downsampling.
+//!
+//! # Feather blending weights
+//!
+//! For [`BlendMode::Feather`] every tile sample is multiplied by:
+//!
+//! * a **border feather** ramp (`feather_fraction`) so tile edges fade to
+//!   ~0.001,
+//! * a **centrality** factor `0.02 + 0.98 * (1 - r^2)^center_power`, where
+//!   `r` is the normalised elliptical distance from the tile centre (`0` at
+//!   the centre, `1` at the border/corners). Enabled by
+//!   `StitchConfig::center_weighting`; the centre of the newest tile therefore
+//!   dominates its overlaps instead of averaging 50/50 with an old tile's edge,
+//! * a **sharpness** factor: tile-level `0.01 + 0.99 * tile_rel^(2*sharpness_power)`
+//!   where `tile_rel` is the tile's mean gradient magnitude normalised by the
+//!   sharpest covering tile, multiplied by local
+//!   `0.35 + 0.65 * clamp(local/mean, 0..1)^sharpness_power` where `local` is
+//!   the sampled local gradient magnitude. Enabled by
+//!   `StitchConfig::sharpness_weighting`; it makes sharper tiles and sharper
+//!   local neighbourhoods win, with floors so flat areas still blend normally
+//!   and tiles reproduce their source seamlessly when they are identical.
+//!
+//! Output stays at full canvas resolution; weighting only chooses which
+//! source samples contribute, never downsamples the result.
 
 use crate::math::{self, Mat3};
-use crate::{BlendMode, RgbaImage, StitchError};
+use crate::sharp::{SharpnessMap, SHARPNESS_FLOOR, SHARPNESS_MIN_MEAN};
+use crate::{BlendMode, RgbaImage, StitchConfig, StitchError};
+
+/// Floor for the local sharpness factor so flat/low-texture areas still blend
+/// normally instead of letting one tile's noise dominate.
+const LOCAL_SHARPNESS_FLOOR: f32 = 0.35;
+
+/// Centrality floor at tile borders/corners.
+const CENTER_FLOOR: f32 = 0.02;
 
 /// Hard upper bound on the canvas area accepted by [`crate::StitchSession::render`]
 /// even if `max_canvas_px` is configured higher, to avoid aborting on
@@ -15,6 +47,8 @@ pub(crate) struct RenderTile<'a> {
     pub transform: &'a Mat3,
     pub image: &'a RgbaImage,
     pub gain: [f32; 3],
+    /// Per-tile sharpness map (computed once when the tile was added).
+    pub sharpness: &'a SharpnessMap,
 }
 
 /// Integer canvas bounds enclosing all transformed tile footprints.
@@ -154,23 +188,22 @@ fn tile_canvas_bbox(
 
 /// Composite all tiles into a full-resolution RGBA canvas.
 ///
-/// * `Feather`: weighted average of all tiles covering a pixel, with a
-///   smoothstep weight that ramps from ~0 at the tile border to 1 over a band
-///   of `feather_fraction * min(tile_width, tile_height)` pixels.
+/// * `Feather`: weighted average of all tiles covering a pixel, combining the
+///   smoothstep border ramp (`feather_fraction * min(tile_width,
+///   tile_height)`), the configured centrality weight and the configured
+///   local+tile sharpness weight (see the module docs).
 /// * `Hard`: tiles are painted in order, later tiles overwrite earlier ones.
 ///
 /// Per-tile RGB gains are applied before accumulation; uncovered pixels are
 /// `(0, 0, 0, 0)` and covered pixels have alpha 255.
 pub(crate) fn render(
     tiles: &[RenderTile<'_>],
-    blend: BlendMode,
-    feather_fraction: f32,
-    max_canvas_px: u64,
+    cfg: &StitchConfig,
 ) -> Result<RgbaImage, StitchError> {
     let Some((ox, oy, cw, ch)) = canvas_bounds(tiles) else {
         return Err(StitchError::NoTiles);
     };
-    let limit = max_canvas_px.min(HARD_MAX_CANVAS_PX);
+    let limit = cfg.max_canvas_px.min(HARD_MAX_CANVAS_PX);
     let area = cw as u64 * ch as u64;
     if area > limit || area > (usize::MAX / 4) as u64 {
         return Err(StitchError::CanvasTooLarge { w: cw, h: ch });
@@ -179,8 +212,16 @@ pub(crate) fn render(
     let n = cwu * chu;
     let mut out = vec![0u8; n * 4];
 
-    match blend {
+    match cfg.blend {
         BlendMode::Feather => {
+            let feather_fraction = cfg.feather_fraction;
+            let center_power = cfg.center_power.max(0.01);
+            let sharpness_power = cfg.sharpness_power.max(0.01);
+            let max_tile_mean = if cfg.sharpness_weighting {
+                tiles.iter().map(|t| t.sharpness.mean).fold(0.0, f32::max)
+            } else {
+                1.0
+            };
             let mut acc = vec![[0f32; 4]; n];
             for t in tiles {
                 let (tw, th) = (t.image.width as usize, t.image.height as usize);
@@ -197,15 +238,25 @@ pub(crate) fn render(
                 let band = (feather_fraction.max(0.0) * tw.min(th) as f32).max(1.0);
                 let max_x = (tw - 1) as f64 + 0.5;
                 let max_y = (th - 1) as f64 + 0.5;
+                let cx = (tw as f32 - 1.0) * 0.5;
+                let cy = (th as f32 - 1.0) * 0.5;
+                let hw = (tw as f32 * 0.5).max(1.0);
+                let hh = (th as f32 * 0.5).max(1.0);
+                let tile_mean = t.sharpness.mean.max(SHARPNESS_MIN_MEAN);
+                let tile_rel = if max_tile_mean <= SHARPNESS_MIN_MEAN {
+                    1.0
+                } else {
+                    (t.sharpness.mean / max_tile_mean).clamp(0.0, 1.0)
+                };
 
-                for cy in y0..=y1 {
-                    let fy = cy as f64;
+                for cy_i in y0..=y1 {
+                    let fy = cy_i as f64;
                     let mut x = inv[0][0] * x0 as f64 + inv[0][1] * fy + inv[0][2];
                     let mut y = inv[1][0] * x0 as f64 + inv[1][1] * fy + inv[1][2];
                     let step_x = inv[0][0];
                     let step_y = inv[1][0];
-                    let row = cy * cwu;
-                    for cx in x0..=x1 {
+                    let row = cy_i * cwu;
+                    for cx_i in x0..=x1 {
                         if x >= -0.5 && x <= max_x && y >= -0.5 && y <= max_y {
                             // Distance to the nearest tile border in tile pixels.
                             let dxl = (x + 0.5) as f32;
@@ -214,9 +265,35 @@ pub(crate) fn render(
                             let dyb = (max_y - y) as f32;
                             let d = dxl.min(dxr).min(dyt).min(dyb).max(0.0);
                             let s = (d / band).min(1.0);
-                            let wt = 0.001 + 0.999 * (s * s * (3.0 - 2.0 * s));
+                            let mut wt = 0.001 + 0.999 * (s * s * (3.0 - 2.0 * s));
+
+                            if cfg.center_weighting {
+                                let nx = (x as f32 - cx) / hw;
+                                let ny = (y as f32 - cy) / hh;
+                                let r2 = (nx * nx + ny * ny).clamp(0.0, 1.0);
+                                wt *= CENTER_FLOOR
+                                    + (1.0 - CENTER_FLOOR) * (1.0 - r2).powf(center_power);
+                            }
+                            if cfg.sharpness_weighting {
+                                let local = t.sharpness.sample(x, y, tw, th);
+                                // Local detail relative to the tile's own mean
+                                // (clamped so very strong edges do not explode).
+                                let local_rel = (local / tile_mean).clamp(0.0, 1.0);
+                                let local_factor = LOCAL_SHARPNESS_FLOOR
+                                    + (1.0 - LOCAL_SHARPNESS_FLOOR)
+                                        * local_rel.powf(sharpness_power);
+                                // Global tile sharpness relative to the sharpest
+                                // covering tile. Squaring the exponent makes a
+                                // sharper tile decisively win its overlaps even
+                                // where a blurred copy smears edges locally.
+                                let tile_factor = SHARPNESS_FLOOR
+                                    + (1.0 - SHARPNESS_FLOOR)
+                                        * tile_rel.powf(sharpness_power * 2.0);
+                                wt *= tile_factor * local_factor;
+                            }
+
                             let [r, g, b] = sample_rgba(data, tw, th, x, y);
-                            let a = &mut acc[row + cx];
+                            let a = &mut acc[row + cx_i];
                             a[0] += r * gr * wt;
                             a[1] += g * gg * wt;
                             a[2] += b * gb * wt;
@@ -328,5 +405,244 @@ pub(crate) fn downsample(img: &RgbaImage, max_dim: u32) -> RgbaImage {
         width: ow,
         height: oh,
         rgba: out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synthetic::{crop_tile, generate_pcb};
+
+    fn tile<'a>(
+        transform: &'a Mat3,
+        image: &'a RgbaImage,
+        sharpness: &'a SharpnessMap,
+    ) -> RenderTile<'a> {
+        RenderTile {
+            transform,
+            image,
+            gain: [1.0; 3],
+            sharpness,
+        }
+    }
+
+    /// Separable Gaussian blur on RGBA (alpha preserved as 255).
+    fn blur(img: &RgbaImage, sigma: f32) -> RgbaImage {
+        let w = img.width as usize;
+        let h = img.height as usize;
+        let r = (sigma * 3.0).ceil() as i32;
+        let mut kernel = Vec::with_capacity((2 * r + 1) as usize);
+        let mut sum = 0f32;
+        for i in -r..=r {
+            let v = (-(i * i) as f32 / (2.0 * sigma * sigma)).exp();
+            kernel.push(v);
+            sum += v;
+        }
+        for k in &mut kernel {
+            *k /= sum;
+        }
+        let mut tmp = vec![0f32; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0f32; 3];
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let xx = (x as i32 + ki as i32 - r).clamp(0, w as i32 - 1) as usize;
+                    let p = (y * w + xx) * 4;
+                    for c in 0..3 {
+                        acc[c] += img.rgba[p + c] as f32 * kv;
+                    }
+                }
+                let o = (y * w + x) * 3;
+                tmp[o..o + 3].copy_from_slice(&acc);
+            }
+        }
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let mut acc = [0f32; 3];
+                for (ki, &kv) in kernel.iter().enumerate() {
+                    let yy = (y as i32 + ki as i32 - r).clamp(0, h as i32 - 1) as usize;
+                    let p = (yy * w + x) * 3;
+                    for c in 0..3 {
+                        acc[c] += tmp[p + c] * kv;
+                    }
+                }
+                let o = (y * w + x) * 4;
+                for c in 0..3 {
+                    out[o + c] = acc[c].round().clamp(0.0, 255.0) as u8;
+                }
+                out[o + 3] = 255;
+            }
+        }
+        RgbaImage {
+            width: img.width,
+            height: img.height,
+            rgba: out,
+        }
+    }
+
+    fn mean_abs_diff(
+        got: &RgbaImage,
+        a: &RgbaImage,
+        dx_a: usize,
+        b: &RgbaImage,
+        dx_b: usize,
+        xs: std::ops::Range<usize>,
+        ys: std::ops::Range<usize>,
+    ) -> (f64, f64) {
+        let mut sa = 0f64;
+        let mut sb = 0f64;
+        let mut n = 0u64;
+        for y in ys {
+            for x in xs.clone() {
+                let g = got.pixel(x as u32, y as u32).unwrap();
+                let pa = a.pixel((x - dx_a) as u32, y as u32).unwrap();
+                let pb = b.pixel((x - dx_b) as u32, y as u32).unwrap();
+                for c in 0..3 {
+                    sa += (g[c] as f64 - pa[c] as f64).abs();
+                    sb += (g[c] as f64 - pb[c] as f64).abs();
+                }
+                n += 3;
+            }
+        }
+        (sa / n as f64, sb / n as f64)
+    }
+
+    #[test]
+    fn sharp_overlapping_tile_wins_over_blurred_one() {
+        let board = generate_pcb(1000, 700, 0x51A2);
+        let sharp = crop_tile(&board, 450.0, 350.0, 400, 300, 0.0, 1.0, 1.0);
+        let sharp_other = crop_tile(&board, 650.0, 350.0, 400, 300, 0.0, 1.0, 1.0);
+        let blurred = blur(&sharp_other, 2.2);
+        let sharp_map = SharpnessMap::from_image(&sharp);
+        let blurred_map = SharpnessMap::from_image(&blurred);
+        assert!(
+            sharp_map.mean > blurred_map.mean * 1.3,
+            "sharpness means {} vs {}",
+            sharp_map.mean,
+            blurred_map.mean
+        );
+
+        let t_sharp = math::IDENTITY;
+        let t_blur = math::translation_mat(200.0, 0.0);
+        let cfg = StitchConfig {
+            exposure_compensation: false,
+            center_weighting: false,
+            ..Default::default()
+        };
+        for reversed in [false, true] {
+            let tiles = if reversed {
+                vec![
+                    tile(&t_blur, &blurred, &blurred_map),
+                    tile(&t_sharp, &sharp, &sharp_map),
+                ]
+            } else {
+                vec![
+                    tile(&t_sharp, &sharp, &sharp_map),
+                    tile(&t_blur, &blurred, &blurred_map),
+                ]
+            };
+            let out = render(&tiles, &cfg).unwrap();
+            assert_eq!((out.width, out.height), (600, 300));
+            let (mae_sharp, mae_blur) =
+                mean_abs_diff(&out, &sharp, 0, &blurred, 200, 240..380, 40..260);
+            assert!(
+                mae_sharp < mae_blur * 0.45,
+                "output should track the sharp tile: mae_sharp {mae_sharp:.2}, mae_blur {mae_blur:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn center_weighting_prefers_more_central_tile() {
+        let red = RgbaImage::filled(400, 300, [220, 20, 20, 255]).unwrap();
+        let blue = RgbaImage::filled(400, 300, [20, 20, 220, 255]).unwrap();
+        let red_map = SharpnessMap::from_image(&red);
+        let blue_map = SharpnessMap::from_image(&blue);
+        let t0 = math::IDENTITY;
+        let t1 = math::translation_mat(150.0, 0.0);
+
+        let cfg = StitchConfig {
+            exposure_compensation: false,
+            ..Default::default()
+        };
+        let out = render(
+            &[tile(&t0, &red, &red_map), tile(&t1, &blue, &blue_map)],
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!((out.width, out.height), (550, 300));
+        // x=200: centre of red tile, near the left edge of blue tile.
+        let p = out.pixel(200, 150).unwrap();
+        assert!(
+            p[0] as i32 - p[2] as i32 > 100,
+            "red should dominate its centre, got {p:?}"
+        );
+        // x=350: centre of blue tile, near the right edge of red tile.
+        let p = out.pixel(350, 150).unwrap();
+        assert!(
+            p[2] as i32 - p[0] as i32 > 100,
+            "blue should dominate its centre, got {p:?}"
+        );
+
+        let cfg_off = StitchConfig {
+            exposure_compensation: false,
+            center_weighting: false,
+            ..Default::default()
+        };
+        let out = render(
+            &[tile(&t0, &red, &red_map), tile(&t1, &blue, &blue_map)],
+            &cfg_off,
+        )
+        .unwrap();
+        for x in [200u32, 350u32] {
+            let p = out.pixel(x, 150).unwrap();
+            assert!(
+                (p[0] as i32 - p[2] as i32).abs() < 10,
+                "without center weighting equal tiles should average evenly at x={x}, got {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sharpness_weighting_can_be_disabled() {
+        let board = generate_pcb(1000, 700, 0x7777);
+        let sharp = crop_tile(&board, 450.0, 350.0, 400, 300, 0.0, 1.0, 1.0);
+        let sharp_other = crop_tile(&board, 650.0, 350.0, 400, 300, 0.0, 1.0, 1.0);
+        let blurred = blur(&sharp_other, 2.2);
+        let sharp_map = SharpnessMap::from_image(&sharp);
+        let blurred_map = SharpnessMap::from_image(&blurred);
+        let t0 = math::IDENTITY;
+        let t1 = math::translation_mat(200.0, 0.0);
+
+        let mae_sharp = |cfg: &StitchConfig| -> f64 {
+            let out = render(
+                &[
+                    tile(&t0, &sharp, &sharp_map),
+                    tile(&t1, &blurred, &blurred_map),
+                ],
+                cfg,
+            )
+            .unwrap();
+            let (mae_sharp, _) = mean_abs_diff(&out, &sharp, 0, &blurred, 200, 240..380, 40..260);
+            mae_sharp
+        };
+        let on = StitchConfig {
+            exposure_compensation: false,
+            center_weighting: false,
+            ..Default::default()
+        };
+        let off = StitchConfig {
+            exposure_compensation: false,
+            center_weighting: false,
+            sharpness_weighting: false,
+            ..Default::default()
+        };
+        let e_on = mae_sharp(&on);
+        let e_off = mae_sharp(&off);
+        assert!(
+            e_on < e_off * 0.5,
+            "sharpness weighting should strongly prefer sharp tile: on {e_on:.2}, off {e_off:.2}"
+        );
     }
 }

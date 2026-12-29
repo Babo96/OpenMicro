@@ -768,9 +768,15 @@ fn duplicate_frame_is_rejected_as_no_movement() {
     let mut s = StitchSession::new(StitchConfig::default());
     let first = s.add_tile(tile.clone()).expect("first tile");
     assert_eq!(first.index, 0);
-    let err = s.add_tile(tile.clone()).expect_err("duplicate must be rejected");
+    let err = s
+        .add_tile(tile.clone())
+        .expect_err("duplicate must be rejected");
     assert!(matches!(err, StitchError::NoMovement), "got {err:?}");
-    assert_eq!(s.tile_count(), 1, "rejected duplicate must not be committed");
+    assert_eq!(
+        s.tile_count(),
+        1,
+        "rejected duplicate must not be committed"
+    );
     // Still rejected if the frozen frame is fed a third time.
     assert!(matches!(s.add_tile(tile), Err(StitchError::NoMovement)));
     assert_eq!(s.tile_count(), 1);
@@ -786,7 +792,9 @@ fn moving_board_on_static_textured_background_aligns_to_the_board() {
     // Add plenty of high-contrast static texture (checker patches) to the desk.
     let mut seed = 0x1234_5678u64;
     let mut rand = move || {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (seed >> 33) as u32
     };
     for _ in 0..90 {
@@ -821,7 +829,9 @@ fn moving_board_on_static_textured_background_aligns_to_the_board() {
 
     let mut s = StitchSession::new(StitchConfig::default());
     s.add_tile(scene(260, 120)).expect("first scene");
-    let p = s.add_tile(scene(340, 150)).expect("second scene should stitch");
+    let p = s
+        .add_tile(scene(340, 150))
+        .expect("second scene should stitch");
     let (tx, ty) = p.translation_px;
     assert!(
         (tx + 80.0).abs() < 4.0 && (ty + 30.0).abs() < 4.0,
@@ -829,6 +839,384 @@ fn moving_board_on_static_textured_background_aligns_to_the_board() {
     );
     assert!(p.inliers >= 12, "inliers {}", p.inliers);
     let (cw, ch) = s.canvas_size();
-    assert!(cw >= 1340 && cw <= 1380, "canvas width {cw}");
-    assert!(ch >= 735 && ch <= 765, "canvas height {ch}");
+    assert!((1340..=1380).contains(&cw), "canvas width {cw}");
+    assert!((735..=765).contains(&ch), "canvas height {ch}");
+}
+
+// ---------------------------------------------------------------------------
+// Center + sharpness blending, same-position sharpness upgrades, live preview
+// ---------------------------------------------------------------------------
+
+fn gaussian_blur(img: &RgbaImage, sigma: f32) -> RgbaImage {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let r = (sigma * 3.0).ceil() as i32;
+    let mut kernel = Vec::with_capacity((2 * r + 1) as usize);
+    let mut sum = 0f32;
+    for i in -r..=r {
+        let v = (-(i * i) as f32 / (2.0 * sigma * sigma)).exp();
+        kernel.push(v);
+        sum += v;
+    }
+    for k in &mut kernel {
+        *k /= sum;
+    }
+    let mut tmp = vec![0f32; w * h * 3];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0f32; 3];
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let xx = (x as i32 + ki as i32 - r).clamp(0, w as i32 - 1) as usize;
+                let p = (y * w + xx) * 4;
+                for c in 0..3 {
+                    acc[c] += img.rgba[p + c] as f32 * kv;
+                }
+            }
+            let o = (y * w + x) * 3;
+            tmp[o..o + 3].copy_from_slice(&acc);
+        }
+    }
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0f32; 3];
+            for (ki, &kv) in kernel.iter().enumerate() {
+                let yy = (y as i32 + ki as i32 - r).clamp(0, h as i32 - 1) as usize;
+                let p = (yy * w + x) * 3;
+                for c in 0..3 {
+                    acc[c] += tmp[p + c] * kv;
+                }
+            }
+            let o = (y * w + x) * 4;
+            for c in 0..3 {
+                out[o + c] = acc[c].round().clamp(0.0, 255.0) as u8;
+            }
+            out[o + 3] = 255;
+        }
+    }
+    RgbaImage {
+        width: img.width,
+        height: img.height,
+        rgba: out,
+    }
+}
+
+fn luma(px: [u8; 4]) -> f32 {
+    0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32
+}
+
+/// Mean absolute difference over all pixels/channels.
+fn mae_vs(a: &RgbaImage, b: &RgbaImage) -> f64 {
+    assert_eq!((a.width, a.height), (b.width, b.height));
+    let mut sum = 0f64;
+    let mut n = 0u64;
+    for y in 0..a.height {
+        for x in 0..a.width {
+            let pa = a.pixel(x, y).unwrap();
+            let pb = b.pixel(x, y).unwrap();
+            for c in 0..3 {
+                sum += (pa[c] as f64 - pb[c] as f64).abs();
+                n += 1;
+            }
+        }
+    }
+    sum / n as f64
+}
+
+/// Extract a `w x h` region starting at canvas pixel `(ox, oy)`.
+fn crop_region(img: &RgbaImage, ox: i64, oy: i64, w: u32, h: u32) -> RgbaImage {
+    let mut out = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let sx = ox + x as i64;
+            let sy = oy + y as i64;
+            if sx >= 0 && sy >= 0 && (sx as u32) < img.width && (sy as u32) < img.height {
+                let p = img.pixel(sx as u32, sy as u32).unwrap();
+                let o = (y as usize * w as usize + x as usize) * 4;
+                out[o..o + 4].copy_from_slice(&p);
+            }
+        }
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        rgba: out,
+    }
+}
+
+/// Mean absolute central-difference luma gradient (sharpness metric).
+fn gradient_metric(img: &RgbaImage) -> f64 {
+    let (w, h) = (img.width as i64, img.height as i64);
+    if w < 3 || h < 3 {
+        return 0.0;
+    }
+    let at = |x: i64, y: i64| luma(img.pixel(x as u32, y as u32).unwrap());
+    let mut sum = 0f64;
+    let mut n = 0u64;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let gx = at(x + 1, y) - at(x - 1, y);
+            let gy = at(x, y + 1) - at(x, y - 1);
+            sum += (gx * gx + gy * gy).sqrt() as f64;
+            n += 1;
+        }
+    }
+    sum / n.max(1) as f64
+}
+
+#[test]
+fn same_position_sharpness_upgrade() {
+    let board = generate_pcb(1200, 900, 0xBEEF);
+    let sharp = crop_tile(&board, 600.0, 450.0, 640, 480, 0.0, 1.0, 1.0);
+    let blurry = gaussian_blur(&sharp, 3.0);
+
+    let cfg = StitchConfig {
+        exposure_compensation: false,
+        ..Default::default()
+    };
+    let mut s = StitchSession::new(cfg);
+    s.add_tile(blurry.clone()).expect("blurry first tile");
+    let before = s.render().unwrap();
+    let before_origin = s.canvas_origin();
+
+    let p = s
+        .add_tile(sharp.clone())
+        .expect("sharper same-position tile should be accepted as upgrade");
+    assert_eq!(p.index, 1);
+    assert_eq!(p.method, AlignmentMethod::SharpnessUpgrade);
+    assert_eq!(p.matched_with, Some(0));
+    assert_eq!(s.tile_count(), 2);
+    assert!(
+        p.translation_px.0.abs() < 2.0 && p.translation_px.1.abs() < 2.0,
+        "expected near-zero translation, got {:?}",
+        p.translation_px
+    );
+    assert!(p.overlap_fraction > 0.98);
+    assert!(p.method.to_string() == "sharpness-upgrade");
+
+    let after = s.render().unwrap();
+    let (oax, oay) = s.canvas_origin();
+    let (obx, oby) = before_origin;
+    let after_aligned = crop_region(&after, oax, oay, 640, 480);
+    let before_aligned = crop_region(&before, obx, oby, 640, 480);
+    let mae_before = mae_vs(&before_aligned, &sharp);
+    let mae_after = mae_vs(&after_aligned, &sharp);
+    let grad_before = gradient_metric(&before_aligned);
+    let grad_after = gradient_metric(&after_aligned);
+    let grad_sharp = gradient_metric(&sharp);
+    eprintln!(
+        "upgrade: MAE before {mae_before:.2} after {mae_after:.2}; gradient before {grad_before:.2} after {grad_after:.2} (sharp {grad_sharp:.2})"
+    );
+    assert!(
+        mae_after < mae_before * 0.5,
+        "mosaic should become much closer to the sharp tile: before {mae_before:.2} after {mae_after:.2}"
+    );
+    assert!(
+        grad_after > grad_before * 1.3,
+        "mosaic sharpness should increase: before {grad_before:.2} after {grad_after:.2}"
+    );
+    assert!(grad_after > grad_sharp * 0.85);
+
+    // An identical sharp duplicate is not a further upgrade.
+    let err = s
+        .add_tile(sharp.clone())
+        .expect_err("identical sharp duplicate must be rejected");
+    assert!(matches!(err, StitchError::NoMovement), "got {err:?}");
+    assert_eq!(s.tile_count(), 2);
+
+    // A blurrier same-position tile is not an upgrade either.
+    let err = s
+        .add_tile(blurry.clone())
+        .expect_err("blurrier same-position tile must be rejected");
+    assert!(matches!(err, StitchError::NoMovement), "got {err:?}");
+    assert_eq!(s.tile_count(), 2);
+    assert_eq!(s.placements().len(), 2);
+
+    // The session is still usable for a genuine move.
+    let moved = crop_tile(&board, 780.0, 450.0, 640, 480, 0.0, 1.0, 1.0);
+    let pm = s.add_tile(moved).expect("overlapping move should align");
+    assert_eq!(pm.matched_with, Some(1));
+    assert!(
+        (pm.translation_px.0 - 180.0).abs() < 3.0,
+        "tx {}",
+        pm.translation_px.0
+    );
+    assert_eq!(s.tile_count(), 3);
+}
+
+#[test]
+fn preview_match_exact_shifted_and_rejects() {
+    let board = generate_pcb(1600, 1100, 0xCAFE);
+    let (tw, th) = (600u32, 450u32);
+    let tile = crop_tile(&board, 700.0, 500.0, tw, th, 0.0, 1.0, 1.0);
+
+    let empty = StitchSession::new(StitchConfig::default());
+    let tile_for_empty = tile.clone();
+    assert!(matches!(
+        empty.match_preview(&tile_for_empty),
+        Err(StitchError::NoTiles)
+    ));
+
+    let mut s = StitchSession::new(StitchConfig::default());
+    let p0 = s.add_tile(tile.clone()).unwrap();
+    let before_count = s.tile_count();
+
+    // Exact same view: preview must accept near-identity (unlike add_tile).
+    let exact = s.match_preview(&tile).expect("exact preview should match");
+    assert_eq!(exact.matched_with, 0);
+    assert_eq!(before_count, s.tile_count());
+    assert!(exact.confidence > 0.4, "confidence {}", exact.confidence);
+    assert!(exact.overlap_fraction > 0.98);
+    assert!(exact.method != AlignmentMethod::SharpnessUpgrade);
+    assert!(matches!(
+        exact.method,
+        AlignmentMethod::Features | AlignmentMethod::PhaseCorrelation
+    ));
+    for (x, y) in [(-0.5, -0.5), (tw as f64 - 0.5, th as f64 - 0.5)] {
+        let a = mat_apply(&exact.transform, x, y);
+        let b = mat_apply(&p0.transform, x, y);
+        assert!(
+            (a.0 - b.0).abs() < 2.0 && (a.1 - b.1).abs() < 2.0,
+            "exact preview transform should equal placement: {a:?} vs {b:?}"
+        );
+    }
+
+    // Known offset live crop: live centre (850, 560) -> live origin at (150, 60)
+    // in the stored tile's coordinates.
+    let live = crop_tile(&board, 850.0, 560.0, tw, th, 0.0, 1.0, 1.0);
+    let pm = s
+        .match_preview(&live)
+        .expect("shifted preview should match");
+    assert_eq!(pm.matched_with, 0);
+    assert!(
+        pm.method == AlignmentMethod::Features || pm.method == AlignmentMethod::PhaseCorrelation
+    );
+    let check = |lx: f64, ly: f64, ex: f64, ey: f64| {
+        let (x, y) = mat_apply(&pm.transform, lx, ly);
+        assert!(
+            (x - ex).abs() < 2.0 && (y - ey).abs() < 2.0,
+            "live ({lx},{ly}) -> ({x:.2},{y:.2}), expected ({ex},{ey})"
+        );
+    };
+    check(0.0, 0.0, 150.0, 60.0);
+    check(299.5, 224.5, 449.5, 284.5);
+    check(tw as f64 - 1.0, th as f64 - 1.0, 749.0, 509.0);
+    assert!(pm.confidence > 0.4);
+    // Coordinate bounds overlap = (600-150)*(450-60)/(600*450) = 0.65.
+    assert!(
+        (pm.overlap_fraction - 0.65).abs() < 0.05,
+        "overlap {}",
+        pm.overlap_fraction
+    );
+
+    // Unrelated board and blank frame must not match.
+    let other_board = generate_pcb(1600, 1100, 0x1234);
+    let unrelated = crop_tile(&other_board, 700.0, 500.0, tw, th, 0.0, 1.0, 1.0);
+    assert!(s.match_preview(&unrelated).is_err());
+    let blank = RgbaImage::filled(tw, th, [128, 128, 128, 255]).unwrap();
+    assert!(s.match_preview(&blank).is_err());
+
+    // Invalid image validation.
+    let small = RgbaImage::filled(8, 8, [0, 0, 0, 255]).unwrap();
+    assert!(matches!(
+        s.match_preview(&small),
+        Err(StitchError::InvalidImage(_))
+    ));
+    let short = RgbaImage {
+        width: 100,
+        height: 100,
+        rgba: vec![0; 100 * 100 * 4 - 4],
+    };
+    assert!(matches!(
+        s.match_preview(&short),
+        Err(StitchError::InvalidImage(_))
+    ));
+    // Non-mutating.
+    assert_eq!(s.tile_count(), 1);
+    assert_eq!(s.placements().len(), 1);
+    assert_eq!(s.placements()[0], p0);
+}
+
+#[test]
+fn preview_match_multiple_tiles_matches_earlier_tile() {
+    let board = generate_pcb(1400, 900, 0x7777);
+    let (tw, th) = (600u32, 450u32);
+    let mut s = StitchSession::new(StitchConfig::default());
+    for cx in [300.0, 700.0, 1100.0] {
+        s.add_tile(crop_tile(&board, cx, 225.0, tw, th, 0.0, 1.0, 1.0))
+            .unwrap();
+    }
+    assert_eq!(s.tile_count(), 3);
+
+    // Live view below tile 0 only: overlaps tile 0 by ~23 % and tile 1 by
+    // ~7.8 % (below min_overlap_fraction), tile 2 not at all.
+    let live = crop_tile(&board, 300.0, 570.0, tw, th, 0.0, 1.0, 1.0);
+    let pm = s
+        .match_preview(&live)
+        .expect("live frame should match earlier tile");
+    assert_eq!(pm.matched_with, 0);
+    assert!(
+        pm.method == AlignmentMethod::Features || pm.method == AlignmentMethod::PhaseCorrelation
+    );
+    // Tile 0 placement is identity; expected translation (0, 345).
+    for (lx, ly, ex, ey) in [
+        (0.0, 0.0, 0.0, 345.0),
+        (
+            tw as f64 - 1.0,
+            th as f64 - 1.0,
+            tw as f64 - 1.0,
+            345.0 + th as f64 - 1.0,
+        ),
+    ] {
+        let (x, y) = mat_apply(&pm.transform, lx, ly);
+        assert!(
+            (x - ex).abs() < 2.0 && (y - ey).abs() < 2.0,
+            "live ({lx},{ly}) -> ({x:.2},{y:.2}), expected ({ex:.2},{ey:.2})"
+        );
+    }
+    assert_eq!(s.tile_count(), 3);
+}
+
+#[test]
+fn preview_match_low_texture_phase_and_near_identity_upgrade_rule() {
+    let board = smooth_texture(900, 700, 21);
+    let (tw, th) = (640u32, 480u32);
+    let tile = crop_tile(&board, 450.0, 350.0, tw, th, 0.0, 1.0, 1.0);
+
+    let mut s = StitchSession::new(StitchConfig::default());
+    let p0 = s.add_tile(tile.clone()).unwrap();
+
+    // Exact low-texture frame: preview accepts near-identity via phase.
+    let exact = s
+        .match_preview(&tile)
+        .expect("near-identity low-texture preview");
+    assert_eq!(exact.matched_with, 0);
+    assert_eq!(exact.method, AlignmentMethod::PhaseCorrelation);
+    for (x, y) in [(-0.5, -0.5), (tw as f64 - 0.5, th as f64 - 0.5)] {
+        let a = mat_apply(&exact.transform, x, y);
+        let b = mat_apply(&p0.transform, x, y);
+        assert!(
+            (a.0 - b.0).abs() < 2.0 && (a.1 - b.1).abs() < 2.0,
+            "exact phase preview transform {a:?} vs {b:?}"
+        );
+    }
+
+    // Shifted low-texture frame still maps to the expected offset.
+    let live = crop_tile(&board, 490.0, 370.0, tw, th, 0.0, 1.0, 1.0);
+    let pm = s.match_preview(&live).expect("shifted low-texture preview");
+    assert_eq!(pm.matched_with, 0);
+    assert_eq!(pm.method, AlignmentMethod::PhaseCorrelation);
+    let (x, y) = mat_apply(&pm.transform, 0.0, 0.0);
+    assert!(
+        (x - 40.0).abs() < 2.0 && (y - 20.0).abs() < 2.0,
+        "phase preview origin mapped to ({x:.2},{y:.2}), expected (40,20)"
+    );
+
+    // The same near-identity phase candidate must not bypass add_tile's
+    // sharpness-upgrade rule: an identical copy is rejected as NoMovement.
+    let err = s
+        .add_tile(tile)
+        .expect_err("identical low-texture duplicate must be rejected");
+    assert!(matches!(err, StitchError::NoMovement), "got {err:?}");
+    assert_eq!(s.tile_count(), 1);
 }
