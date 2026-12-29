@@ -1815,7 +1815,7 @@ mod tests {
     #[test]
     fn maps_pixel_format_fourccs() {
         assert_eq!(V4L2_PIX_FMT_MJPEG, 0x4750_4a4d);
-        assert_eq!(V4L2_PIX_FMT_YUYV, 0x5659_5959);
+        assert_eq!(V4L2_PIX_FMT_YUYV, 0x5659_5559);
         assert_eq!(
             pixel_format_from_fourcc(V4L2_PIX_FMT_MJPEG),
             Some(PixelFormat::Mjpeg)
@@ -1863,8 +1863,8 @@ mod tests {
     #[test]
     fn parses_c_char_arrays() {
         let mut buf = [0u8; 32];
-        buf[..10].copy_from_slice(b" USB Camera");
-        buf[10] = b' ';
+        buf[..11].copy_from_slice(b" USB Camera");
+        buf[11] = b' ';
         assert_eq!(c_array_to_string(&buf), "USB Camera");
         assert_eq!(c_array_to_string(&[0u8; 32]), "");
         assert_eq!(c_array_to_string(b"g_webcam\0\0\0\0\0\0\0\0"), "g_webcam");
