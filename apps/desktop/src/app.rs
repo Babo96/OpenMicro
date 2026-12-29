@@ -385,14 +385,25 @@ impl OpenMicroApp {
             ctx.request_repaint();
         }
 
-        // 2b. Board Scan: auto-capture + throttled live overlap hint. Skipped
-        // while the two-sided alignment window is in front.
+        // 2b. Board Scan: auto-capture + throttled live overlap hint (or, in
+        // Preview mode, the throttled live feature match for the ghost layer).
+        // Skipped while the two-sided alignment window is in front.
         if self.board_scan.mode_active && !self.two_sided.open {
             if let Some(frame) = self.session.displayed.clone() {
                 let now = self.time;
+                let preview = self.board_scan.preview_mode;
                 match self.board_scan.auto_tick(&frame, now) {
                     Some(res) => self.report_board_capture(res),
-                    None => self.board_scan.maybe_update_overlap(&frame, now),
+                    None if !preview => self.board_scan.maybe_update_overlap(&frame, now),
+                    None => {}
+                }
+                if preview {
+                    // A capture above cleared the match; this same frame can
+                    // immediately rematch. Preview mode skips the overlap hint.
+                    self.board_scan.maybe_update_preview_match(&frame, now);
+                    self.board_scan.ensure_preview();
+                } else {
+                    self.board_scan.clear_preview_match();
                 }
             }
         }
@@ -503,6 +514,17 @@ impl OpenMicroApp {
             && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
         {
             self.focus_stack.open = false;
+            return;
+        }
+        // Board Scan Preview mode: Esc leaves Preview mode (back to the live
+        // canvas) before any mark-tool cancel. The settings / two-sided
+        // windows above own Esc while they are open.
+        if self.board_scan.mode_active
+            && self.board_scan.preview_mode
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.board_scan.set_preview_mode(false);
+            self.reset_canvas_for_board_mode();
             return;
         }
         // F6: open the focus stacking window, or add the displayed frame when
@@ -1273,18 +1295,48 @@ impl OpenMicroApp {
 
     /// Keep at least a corner of the image inside the canvas after panning/zooming.
     pub fn clamp_pan(&mut self, rect: Rect) {
-        let Some(frame) = self.session.displayed.as_ref() else {
-            self.canvas.pan = Vec2::ZERO;
-            return;
-        };
+        match self.session.displayed.as_ref() {
+            Some(frame) => self.clamp_pan_for_dims(rect, [frame.width, frame.height]),
+            None => self.canvas.pan = Vec2::ZERO,
+        }
+    }
+
+    /// [`OpenMicroApp::clamp_pan`] for arbitrary image dimensions (the Board
+    /// Scan preview canvas clamps against the scan preview size, not the live
+    /// frame).
+    pub fn clamp_pan_for_dims(&mut self, rect: Rect, dims: [u32; 2]) {
         let scale = self.point_scale();
-        let half_w = frame.width as f32 * scale * 0.5;
-        let half_h = frame.height as f32 * scale * 0.5;
+        let half_w = dims[0] as f32 * scale * 0.5;
+        let half_h = dims[1] as f32 * scale * 0.5;
         let margin = 48.0;
         let max_x = (half_w + rect.width() * 0.5 - margin).max(0.0);
         let max_y = (half_h + rect.height() * 0.5 - margin).max(0.0);
         self.canvas.pan.x = self.canvas.pan.x.clamp(-max_x, max_x);
         self.canvas.pan.y = self.canvas.pan.y.clamp(-max_y, max_y);
+    }
+
+    /// Zoom around `anchor` keeping the image point under it fixed, clamping
+    /// pan against explicit image dimensions.
+    pub fn zoom_canvas_about_dims(
+        &mut self,
+        factor: f32,
+        anchor: Option<Pos2>,
+        rect: Rect,
+        dims: [u32; 2],
+    ) {
+        let anchor = anchor.unwrap_or_else(|| rect.center());
+        let old = self.canvas.zoom;
+        let new = (old * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (new - old).abs() < 1e-6 {
+            return;
+        }
+        let ratio = new / old;
+        let center = rect.center() + self.canvas.pan;
+        self.canvas.pan = anchor - rect.center() - (anchor - center) * ratio;
+        self.canvas.zoom = new;
+        self.canvas.fit_requested = false;
+        self.canvas.fit_active = false;
+        self.clamp_pan_for_dims(rect, dims);
     }
 
     /// Logical points per image pixel for the current zoom.

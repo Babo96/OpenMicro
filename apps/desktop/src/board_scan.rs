@@ -40,6 +40,16 @@ pub const ALIGN_PREVIEW_MAX_DIM: u32 = 1400;
 pub const PANE_TEXTURE_MAX_DIM: u32 = 1200;
 /// Minimum interval between two live overlap estimates.
 pub const OVERLAP_ESTIMATE_INTERVAL_S: f64 = 0.4;
+/// Minimum interval between two live preview feature-match attempts.
+pub const PREVIEW_MATCH_INTERVAL_S: f64 = 0.18;
+/// A failed preview match keeps the previous match for this long so the ghost
+/// does not flicker while the board is moving.
+pub const PREVIEW_MATCH_GRACE_S: f64 = 0.55;
+/// Default opacity of the translucent live ghost over the scan preview.
+pub const PREVIEW_OPACITY_DEFAULT: f32 = 0.45;
+/// Allowed range for the live ghost opacity.
+pub const PREVIEW_OPACITY_MIN: f32 = 0.15;
+pub const PREVIEW_OPACITY_MAX: f32 = 0.85;
 /// How long a moved, steady scene must stay still before auto-capture fires.
 pub const AUTO_STABLE_S: f64 = 0.8;
 /// Cyan X-ray tint used for the aligned back side (overlay + exports).
@@ -74,7 +84,7 @@ pub fn friendly_stitch_error(e: &StitchError) -> String {
             "No overlap found — move the board so it overlaps the previous tile (~30–50%) and shows new area. If the background is fixed while only the board moves, make the board fill more of the frame.".into()
         }
         StitchError::NoMovement => {
-            "No movement detected — this view is the same as the previous tile. Move the board (or pan the camera) to a new overlapping area (~30–50%) and capture again. If the camera is frozen, press Space to unfreeze.".into()
+            "No movement detected — this view matches the previous tile and isn't sharper. Move the board to a new overlapping area (~30–50%), or refocus and capture again to upgrade sharpness if the new view is sharper. If the camera is frozen, press Space to unfreeze.".into()
         }
         StitchError::TooFewFeatures(_) => {
             "Not enough texture/detail to match — add light or overlap more of the board.".into()
@@ -93,6 +103,37 @@ pub fn friendly_stitch_error(e: &StitchError) -> String {
                 .into()
         }
         StitchError::Io(msg) => format!("Stitching failed: {msg}"),
+    }
+}
+
+/// Toast title + detail for an accepted Board Scan tile. Pure so the
+/// sharpness-upgrade / phase-correlation wording is unit-tested.
+pub fn capture_report(side: BoardSide, n: usize, p: &TilePlacement) -> (String, String) {
+    if p.index == 0 {
+        (
+            format!("{} side · first tile captured", side.label()),
+            "Move the board ~30–50% and capture the next tile (F7).".into(),
+        )
+    } else if p.method == om_stitch::AlignmentMethod::SharpnessUpgrade {
+        (
+            format!("{} side · sharper tile {n} merged", side.label()),
+            "Same-position capture upgraded the stitch with sharper pixels.".into(),
+        )
+    } else {
+        let method = match p.method {
+            om_stitch::AlignmentMethod::PhaseCorrelation => " · phase correlation",
+            om_stitch::AlignmentMethod::SharpnessUpgrade => " · sharpness upgrade",
+            _ => "",
+        };
+        (
+            format!("{} side · tile {n} stitched", side.label()),
+            format!(
+                "conf {:.2} · overlap {:.0}% · rot {:.1}°{method}",
+                p.confidence,
+                p.overlap_fraction * 100.0,
+                p.rotation_deg
+            ),
+        )
     }
 }
 
@@ -447,6 +488,78 @@ struct AutoCapture {
     stable_since: Option<f64>,
 }
 
+/// Live registration of the current camera frame against the active side's
+/// stitched tiles (Preview mode).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LivePreviewMatch {
+    /// Live frame tile pixel-centre coords -> session mosaic canvas coords
+    /// (same frame as `TilePlacement::transform`).
+    pub transform: om_stitch::Mat3,
+    pub matched_with: usize,
+    pub inliers: usize,
+    pub confidence: f32,
+    pub overlap_fraction: f32,
+    pub method: om_stitch::AlignmentMethod,
+    /// Active side generation when the match was made.
+    pub generation: u64,
+    /// Time of the last successful match (seconds).
+    pub matched_at: f64,
+}
+
+/// Map a point through a 3×3 affine transform.
+pub fn map_preview_point(transform: &om_stitch::Mat3, p: [f64; 2]) -> [f64; 2] {
+    let m = transform;
+    [
+        m[0][0] * p[0] + m[0][1] * p[1] + m[0][2],
+        m[1][0] * p[0] + m[1][1] * p[1] + m[1][2],
+    ]
+}
+
+/// Map a live-frame pixel-centre point into the rendered scan preview image
+/// (pixel-centre coordinates): apply `transform` (canvas coords), subtract the
+/// session's `canvas_origin`, then scale the full canvas to the preview dims.
+pub fn live_to_preview_point(
+    live_p: [f64; 2],
+    transform: &om_stitch::Mat3,
+    origin: (i64, i64),
+    full_canvas: (u32, u32),
+    preview_dims: [u32; 2],
+) -> [f32; 2] {
+    let c = map_preview_point(transform, live_p);
+    let x = c[0] - origin.0 as f64;
+    let y = c[1] - origin.1 as f64;
+    let sx = if full_canvas.0 > 0 {
+        preview_dims[0] as f64 / full_canvas.0 as f64
+    } else {
+        1.0
+    };
+    let sy = if full_canvas.1 > 0 {
+        preview_dims[1] as f64 / full_canvas.1 as f64
+    } else {
+        1.0
+    };
+    [(x * sx) as f32, (y * sy) as f32]
+}
+
+/// Four preview-image corner points of the live frame footprint, in the order
+/// top-left, top-right, bottom-right, bottom-left of the live frame.
+pub fn preview_match_footprint(
+    transform: &om_stitch::Mat3,
+    live_dims: [u32; 2],
+    origin: (i64, i64),
+    full_canvas: (u32, u32),
+    preview_dims: [u32; 2],
+) -> [[f32; 2]; 4] {
+    let w = live_dims[0] as f64;
+    let h = live_dims[1] as f64;
+    [
+        live_to_preview_point([-0.5, -0.5], transform, origin, full_canvas, preview_dims),
+        live_to_preview_point([w - 0.5, -0.5], transform, origin, full_canvas, preview_dims),
+        live_to_preview_point([w - 0.5, h - 0.5], transform, origin, full_canvas, preview_dims),
+        live_to_preview_point([-0.5, h - 0.5], transform, origin, full_canvas, preview_dims),
+    ]
+}
+
 /// Board Scan workflow state: two independent sides, live overlap hint and
 /// optional auto-capture.
 pub struct BoardScanState {
@@ -455,11 +568,21 @@ pub struct BoardScanState {
     pub mode_active: bool,
     pub auto_capture: bool,
     pub overlap_estimate: Option<OverlapEstimate>,
+    /// Preview mode: main canvas shows the stitched scan with the live camera
+    /// as a translucent ghost attached via live feature matching.
+    pub preview_mode: bool,
+    /// Opacity of the live ghost layer (clamped to
+    /// [`PREVIEW_OPACITY_MIN`]..=[`PREVIEW_OPACITY_MAX`]).
+    pub preview_opacity: f32,
+    /// Latest live registration against the active side (Preview mode).
+    pub preview_match: Option<LivePreviewMatch>,
     /// Stable id of the board manifest for the current scan session. Created on
     /// demand when a side is finished / aligned and reset when a fresh scan
     /// (both sides empty) starts a new tile.
     pub board_id: Option<String>,
     last_overlap_at: Option<f64>,
+    last_preview_attempt: Option<f64>,
+    last_preview_success: Option<f64>,
     auto: AutoCapture,
 }
 
@@ -477,10 +600,59 @@ impl BoardScanState {
             mode_active: false,
             auto_capture: false,
             overlap_estimate: None,
+            preview_mode: false,
+            preview_opacity: PREVIEW_OPACITY_DEFAULT,
+            preview_match: None,
             board_id: None,
             last_overlap_at: None,
+            last_preview_attempt: None,
+            last_preview_success: None,
             auto: AutoCapture::default(),
         }
+    }
+
+    /// Drop the live preview match and its throttle/grace timestamps.
+    pub fn clear_preview_match(&mut self) {
+        self.preview_match = None;
+        self.last_preview_attempt = None;
+        self.last_preview_success = None;
+    }
+
+    /// Enable or disable Preview mode. Turning it on when Board Scan is not
+    /// active is ignored; any change clears the current match and timers so
+    /// the next tick re-matches from scratch.
+    pub fn set_preview_mode(&mut self, on: bool) {
+        let on = on && self.mode_active;
+        if self.preview_mode != on {
+            self.preview_mode = on;
+            self.overlap_estimate = None;
+            self.last_overlap_at = None;
+            self.clear_preview_match();
+        }
+    }
+
+    /// Toggle Preview mode.
+    #[allow(dead_code)] // API symmetry / tests; the UI uses a checkbox.
+    pub fn toggle_preview_mode(&mut self) {
+        self.set_preview_mode(!self.preview_mode);
+    }
+
+    /// Set the live ghost opacity (clamped).
+    pub fn set_preview_opacity(&mut self, opacity: f32) {
+        self.preview_opacity = if opacity.is_finite() {
+            opacity.clamp(PREVIEW_OPACITY_MIN, PREVIEW_OPACITY_MAX)
+        } else {
+            PREVIEW_OPACITY_DEFAULT
+        };
+    }
+
+    /// The current preview match when it still belongs to the active side's
+    /// current tiles (generation matches).
+    pub fn valid_preview_match(&self) -> Option<&LivePreviewMatch> {
+        let generation = self.active().generation;
+        self.preview_match
+            .as_ref()
+            .filter(|m| m.generation == generation)
     }
 
     /// Board id for this scan session, created on demand (`boards_dir` is only
@@ -515,8 +687,10 @@ impl BoardScanState {
     /// Enter Board Scan mode (keeps existing tiles).
     pub fn enter_mode(&mut self) {
         self.mode_active = true;
+        self.preview_mode = false;
         self.overlap_estimate = None;
         self.last_overlap_at = None;
+        self.clear_preview_match();
         self.auto.prev_thumb = None;
         self.auto.stable_since = None;
         self.auto.last_attempt = None;
@@ -526,8 +700,10 @@ impl BoardScanState {
     pub fn exit_mode(&mut self) {
         self.mode_active = false;
         self.auto_capture = false;
+        self.preview_mode = false;
         self.overlap_estimate = None;
         self.last_overlap_at = None;
+        self.clear_preview_match();
         self.auto.prev_thumb = None;
         self.auto.stable_since = None;
     }
@@ -545,6 +721,7 @@ impl BoardScanState {
             Ok(_) => {
                 self.overlap_estimate = None;
                 self.last_overlap_at = None;
+                self.clear_preview_match();
                 self.auto.last_attempt = thumb.clone();
                 self.auto.ref_thumb = thumb.clone();
                 self.auto.prev_thumb = thumb;
@@ -566,6 +743,7 @@ impl BoardScanState {
         if ok {
             self.overlap_estimate = None;
             self.last_overlap_at = None;
+            self.clear_preview_match();
             self.auto.ref_thumb = None;
             self.auto.stable_since = None;
             self.auto.last_attempt = None;
@@ -578,6 +756,7 @@ impl BoardScanState {
         self.sides[idx].reset();
         self.overlap_estimate = None;
         self.last_overlap_at = None;
+        self.clear_preview_match();
         self.auto.ref_thumb = None;
         self.auto.prev_thumb = None;
         self.auto.stable_since = None;
@@ -589,6 +768,7 @@ impl BoardScanState {
             self.active_side = side;
             self.overlap_estimate = None;
             self.last_overlap_at = None;
+            self.clear_preview_match();
             self.auto.prev_thumb = None;
             self.auto.stable_since = None;
             self.auto.last_attempt = None;
@@ -683,6 +863,71 @@ impl BoardScanState {
         }
         self.last_overlap_at = Some(now);
         self.overlap_estimate(live_frame);
+    }
+
+    /// Throttled live feature match used by Preview mode: register the current
+    /// live frame against the active side's tiles for the translucent ghost.
+    ///
+    /// * Inactive when the mode is off or the active side has no tiles (the
+    ///   match is cleared).
+    /// * Attempts run at most every [`PREVIEW_MATCH_INTERVAL_S`]; the first
+    ///   attempt after a clear/reset is immediate.
+    /// * A failed attempt keeps a fresh previous match for
+    ///   [`PREVIEW_MATCH_GRACE_S`] so the ghost does not flicker while the
+    ///   board is moving, then clears it. Match failures are normal and never
+    ///   touch `last_error`.
+    pub fn maybe_update_preview_match(&mut self, live_frame: &Frame, now: f64) {
+        if !self.mode_active || !self.preview_mode {
+            self.clear_preview_match();
+            return;
+        }
+        let idx = self.active_side.index();
+        if self.sides[idx].tile_count() == 0 {
+            self.clear_preview_match();
+            return;
+        }
+        if let Some(t) = self.last_preview_attempt {
+            if now - t < PREVIEW_MATCH_INTERVAL_S && now >= t {
+                return;
+            }
+        }
+        self.last_preview_attempt = Some(now);
+        let res = match frame_to_stitch_image(live_frame) {
+            Ok(image) => self.sides[idx].session.match_preview(&image),
+            Err(_) => {
+                // Invalid live frame behaves like a failed match.
+                self.preview_match_failed(now);
+                return;
+            }
+        };
+        match res {
+            Ok(m) => {
+                let generation = self.sides[idx].generation;
+                self.preview_match = Some(LivePreviewMatch {
+                    transform: m.transform,
+                    matched_with: m.matched_with,
+                    inliers: m.inliers,
+                    confidence: m.confidence,
+                    overlap_fraction: m.overlap_fraction,
+                    method: m.method,
+                    generation,
+                    matched_at: now,
+                });
+                self.last_preview_success = Some(now);
+            }
+            Err(_) => self.preview_match_failed(now),
+        }
+    }
+
+    fn preview_match_failed(&mut self, now: f64) {
+        let generation = self.sides[self.active_side.index()].generation;
+        let fresh = self.preview_match.as_ref().is_some_and(|m| m.generation == generation)
+            && self
+                .last_preview_success
+                .is_some_and(|t| now >= t && now - t <= PREVIEW_MATCH_GRACE_S);
+        if !fresh {
+            self.preview_match = None;
+        }
     }
 
     /// Auto-capture tick, called once per frame with the displayed frame and
@@ -2046,7 +2291,11 @@ mod tests {
         assert!(msg(StitchError::TooFewFeatures("x".into())).contains("texture"));
         assert!(msg(StitchError::TooMuchRotationOrScale).contains("rotation"));
         let nomove = msg(StitchError::NoMovement);
-        assert!(nomove.contains("No movement detected") && nomove.contains("frozen"));
+        assert!(
+            nomove.contains("No movement detected")
+                && nomove.contains("sharper")
+                && nomove.contains("frozen")
+        );
         let canvas = msg(StitchError::CanvasTooLarge { w: 9000, h: 9000 });
         assert!(canvas.contains("9000×9000") && canvas.contains("size limit"));
         assert!(msg(StitchError::NoTiles).contains("No tiles"));
@@ -3245,4 +3494,332 @@ mod tests {
         assert!(p[3] > 200 && p[2] > p[0], "overlay preview should be cyan tinted, got {p:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // -----------------------------------------------------------------------
+    // Board Scan Preview mode (live ghost + feature match)
+    // -----------------------------------------------------------------------
+
+    const PREVIEW_TILE: (u32, u32) = (400, 300);
+
+    fn preview_board() -> StitchImage {
+        om_stitch::synthetic::generate_pcb(900, 600, 0xB0A2D)
+    }
+
+    fn preview_crop(board: &StitchImage, cx: f64, cy: f64) -> Frame {
+        let (w, h) = PREVIEW_TILE;
+        let tile = om_stitch::synthetic::crop_tile(board, cx, cy, w, h, 0.0, 1.0, 1.0);
+        frame_from_stitch(&tile)
+    }
+
+    /// Board Scan with one tile (board centre 300,300) and Preview mode on.
+    fn preview_state() -> (BoardScanState, StitchImage) {
+        let board = preview_board();
+        let mut st = BoardScanState::new();
+        st.enter_mode();
+        st.capture_tile(&preview_crop(&board, 300.0, 300.0)).unwrap();
+        st.set_preview_mode(true);
+        (st, board)
+    }
+
+    #[test]
+    fn preview_mode_defaults_and_state_transitions() {
+        let mut st = BoardScanState::new();
+        assert!(!st.preview_mode);
+        assert!(!st.mode_active);
+        assert!(st.preview_match.is_none());
+        assert!((st.preview_opacity - PREVIEW_OPACITY_DEFAULT).abs() < 1e-6);
+        // Ignored while Board Scan is not active.
+        st.set_preview_mode(true);
+        assert!(!st.preview_mode);
+        st.enter_mode();
+        st.set_preview_mode(true);
+        assert!(st.preview_mode);
+        // Opacity clamps.
+        st.set_preview_opacity(99.0);
+        assert!((st.preview_opacity - PREVIEW_OPACITY_MAX).abs() < 1e-6);
+        st.set_preview_opacity(-5.0);
+        assert!((st.preview_opacity - PREVIEW_OPACITY_MIN).abs() < 1e-6);
+        st.set_preview_opacity(f32::NAN);
+        assert!((st.preview_opacity - PREVIEW_OPACITY_DEFAULT).abs() < 1e-6);
+        // Toggling off clears; toggling back on works.
+        st.toggle_preview_mode();
+        assert!(!st.preview_mode);
+        st.toggle_preview_mode();
+        assert!(st.preview_mode);
+        // exit_mode forces preview mode off.
+        st.exit_mode();
+        assert!(!st.preview_mode);
+        assert!(!st.mode_active);
+        // enter_mode starts with preview mode off.
+        st.enter_mode();
+        st.set_preview_mode(true);
+        assert!(st.preview_mode);
+        st.enter_mode();
+        assert!(!st.preview_mode);
+        assert!(st.preview_match.is_none());
+    }
+
+    #[test]
+    fn preview_match_attaches_overlapping_live_frame() {
+        let (mut st, board) = preview_state();
+        // Live view shifted 80 px right / 40 px down on the board relative to
+        // the tile: live content maps to tile x+80, y+40.
+        let live = preview_crop(&board, 380.0, 340.0);
+        st.maybe_update_preview_match(&live, 10.0);
+        let m = st
+            .preview_match
+            .clone()
+            .expect("overlapping live frame should match");
+        assert_eq!(m.matched_with, 0);
+        assert_eq!(m.generation, st.active().generation);
+        assert!((m.matched_at - 10.0).abs() < 1e-9);
+        assert!(m.inliers > 0 && m.confidence > 0.0 && m.overlap_fraction > 0.0);
+        assert!(matches!(
+            m.method,
+            om_stitch::AlignmentMethod::Features | om_stitch::AlignmentMethod::PhaseCorrelation
+        ));
+        assert!(st.valid_preview_match().is_some());
+        assert!(st.active().last_error.is_none());
+
+        // Live centre maps to tile centre shifted by the known offset.
+        let session = &st.active().session;
+        let (origin, full) = (session.canvas_origin(), session.canvas_size());
+        assert_eq!(full, PREVIEW_TILE);
+        let scale = 0.5; // pretend the preview was downscaled to 200×150
+        let preview_dims = [
+            (full.0 as f32 * scale) as u32,
+            (full.1 as f32 * scale) as u32,
+        ];
+        let center = live_to_preview_point(
+            [199.5, 149.5],
+            &m.transform,
+            origin,
+            full,
+            preview_dims,
+        );
+        let ex_x = (199.5 + 80.0 - origin.0 as f64) * scale as f64;
+        let ex_y = (149.5 + 40.0 - origin.1 as f64) * scale as f64;
+        assert!((center[0] as f64 - ex_x).abs() < 3.0, "x {center:?} vs {ex_x}");
+        assert!((center[1] as f64 - ex_y).abs() < 3.0, "y {center:?} vs {ex_y}");
+
+        // Full-resolution preview (400×300) maps 1:1 to the tile frame.
+        let full_pt = live_to_preview_point(
+            [199.5, 149.5],
+            &m.transform,
+            origin,
+            full,
+            [full.0, full.1],
+        );
+        assert!((full_pt[0] - 279.5).abs() < 3.0, "{full_pt:?}");
+        assert!((full_pt[1] - 189.5).abs() < 3.0, "{full_pt:?}");
+
+        // Footprint corners follow the same mapping and stay an axis-aligned
+        // rectangle for this translation-only match.
+        let fp = preview_match_footprint(&m.transform, [400, 300], origin, full, [400, 300]);
+        assert!(fp[0][0] < fp[1][0] && fp[0][1] < fp[3][1]);
+    }
+
+    #[test]
+    fn preview_match_rejects_identical_frame_and_matches_same_view() {
+        // A live frame identical to the stored tile is accepted by
+        // match_preview (near-identity allowed) and maps onto the same spot.
+        let (mut st, board) = preview_state();
+        let same = preview_crop(&board, 300.0, 300.0);
+        st.maybe_update_preview_match(&same, 1.0);
+        let m = st
+            .preview_match
+            .clone()
+            .expect("identical frame should still register in preview");
+        assert_eq!(m.matched_with, 0);
+        let session = &st.active().session;
+        let pt = live_to_preview_point(
+            [200.0, 150.0],
+            &m.transform,
+            session.canvas_origin(),
+            session.canvas_size(),
+            [PREVIEW_TILE.0, PREVIEW_TILE.1],
+        );
+        assert!((pt[0] - 200.0).abs() < 3.0, "{pt:?}");
+        assert!((pt[1] - 150.0).abs() < 3.0, "{pt:?}");
+    }
+
+    #[test]
+    fn preview_match_throttle_grace_and_failure() {
+        let (mut st, board) = preview_state();
+        let live = preview_crop(&board, 380.0, 340.0);
+        st.maybe_update_preview_match(&live, 10.0);
+        let first = st.preview_match.clone().expect("match");
+        assert_eq!(first.matched_at, 10.0);
+
+        // Inside the throttle interval: no new attempt / no change.
+        let later = preview_crop(&board, 340.0, 300.0);
+        st.maybe_update_preview_match(&later, 10.05);
+        assert_eq!(st.preview_match.as_ref().unwrap().matched_at, 10.0);
+        assert_eq!(st.preview_match.as_ref().unwrap().transform, first.transform);
+
+        // After the interval the transform updates.
+        st.maybe_update_preview_match(&later, 10.25);
+        let second = st.preview_match.clone().expect("match");
+        assert_eq!(second.matched_at, 10.25);
+
+        // An unrelated frame fails: within the grace window the previous match
+        // is kept (no flicker, no error set).
+        let other_board = om_stitch::synthetic::generate_pcb(900, 600, 0xDEAD_BEEF);
+        let unrelated = preview_crop(&other_board, 300.0, 300.0);
+        st.maybe_update_preview_match(&unrelated, 10.5);
+        let kept = st.preview_match.clone().expect("fresh match kept through grace");
+        assert_eq!(kept.matched_at, 10.25);
+        assert_eq!(kept.transform, second.transform);
+        assert!(st.active().last_error.is_none());
+
+        // Past the grace window the stale match is cleared.
+        st.maybe_update_preview_match(&unrelated, 11.3);
+        assert!(st.preview_match.is_none());
+        assert!(st.valid_preview_match().is_none());
+        assert!(st.active().last_error.is_none());
+
+        // Mode off / inactive / no tiles: cleared and no match.
+        st.maybe_update_preview_match(&live, 12.0);
+        assert!(st.preview_match.is_some());
+        st.set_preview_mode(false);
+        assert!(st.preview_match.is_none());
+        st.set_preview_mode(true);
+        st.maybe_update_preview_match(&live, 13.0);
+        assert!(st.preview_match.is_some());
+        st.exit_mode();
+        st.maybe_update_preview_match(&live, 14.0);
+        assert!(st.preview_match.is_none());
+        // Zero tiles.
+        let mut empty = BoardScanState::new();
+        empty.enter_mode();
+        empty.set_preview_mode(true);
+        empty.maybe_update_preview_match(&live, 1.0);
+        assert!(empty.preview_match.is_none());
+    }
+
+    #[test]
+    fn preview_match_invalidated_by_tile_changes() {
+        let (mut st, board) = preview_state();
+        let live = preview_crop(&board, 380.0, 340.0);
+        st.maybe_update_preview_match(&live, 1.0);
+        assert!(st.preview_match.is_some());
+
+        // Capture clears the match (transform may no longer apply).
+        st.capture_tile(&preview_crop(&board, 500.0, 300.0)).unwrap();
+        assert!(st.preview_match.is_none());
+        st.maybe_update_preview_match(&live, 2.0);
+        assert!(st.preview_match.is_some());
+
+        // Undo clears it too.
+        assert!(st.undo_last());
+        assert!(st.preview_match.is_none());
+        st.maybe_update_preview_match(&live, 3.0);
+        assert!(st.preview_match.is_some());
+
+        // Switching side clears it.
+        st.set_active_side(BoardSide::Back);
+        assert!(st.preview_match.is_none());
+
+        // Reset clears it.
+        st.set_active_side(BoardSide::Front);
+        st.maybe_update_preview_match(&live, 4.0);
+        assert!(st.preview_match.is_some());
+        st.reset_side();
+        assert!(st.preview_match.is_none());
+
+        // A match made before a new tile belongs to the old generation and is
+        // not treated as valid.
+        st.capture_tile(&preview_crop(&board, 300.0, 300.0)).unwrap();
+        st.maybe_update_preview_match(&live, 5.0);
+        let stale = st.preview_match.clone().expect("match");
+        assert_eq!(stale.generation, st.active().generation);
+        st.sides[0].generation = stale.generation + 1;
+        assert!(st.valid_preview_match().is_none());
+    }
+
+    #[test]
+    fn preview_coordinate_helpers() {
+        let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        // Identity mapping, origin 0, full 800×600, preview 400×300 (0.5×).
+        let p = live_to_preview_point([100.0, 200.0], &identity, (0, 0), (800, 600), [400, 300]);
+        assert!((p[0] - 50.0).abs() < 1e-4 && (p[1] - 100.0).abs() < 1e-4, "{p:?}");
+
+        // Translated transform with a positive origin: canvas (10,5) - (10,5) = 0.
+        let translated = [[1.0, 0.0, 10.0], [0.0, 1.0, 5.0], [0.0, 0.0, 1.0]];
+        let p = live_to_preview_point([0.0, 0.0], &translated, (10, 5), (800, 600), [400, 300]);
+        assert!(p[0].abs() < 1e-4 && p[1].abs() < 1e-4, "{p:?}");
+
+        // Negative origin adds the offset before scaling.
+        let p = live_to_preview_point([0.0, 0.0], &translated, (-40, -20), (800, 600), [400, 300]);
+        assert!((p[0] - 25.0).abs() < 1e-4 && (p[1] - 12.5).abs() < 1e-4, "{p:?}");
+
+        // Scale + translation (2× zoom of the live frame).
+        let scaled = [[2.0, 0.0, 100.0], [0.0, 2.0, 50.0], [0.0, 0.0, 1.0]];
+        let p = live_to_preview_point([10.0, 20.0], &scaled, (100, 50), (800, 600), [400, 300]);
+        assert!((p[0] - 10.0).abs() < 1e-4 && (p[1] - 20.0).abs() < 1e-4, "{p:?}");
+
+        // Footprint uses the [-0.5, w-0.5] pixel-centre convention.
+        let fp = preview_match_footprint(&identity, [100, 50], (0, 0), (200, 100), [100, 50]);
+        assert!((fp[0][0] + 0.25).abs() < 1e-4 && (fp[0][1] + 0.25).abs() < 1e-4, "{fp:?}");
+        assert!((fp[1][0] - 49.75).abs() < 1e-4, "{fp:?}");
+        assert!((fp[2][0] - 49.75).abs() < 1e-4 && (fp[2][1] - 24.75).abs() < 1e-4, "{fp:?}");
+        assert!((fp[3][0] + 0.25).abs() < 1e-4 && (fp[3][1] - 24.75).abs() < 1e-4, "{fp:?}");
+    }
+
+
+    #[test]
+    fn sharpness_upgrade_capture_reports_upgrade() {
+        let board = om_stitch::synthetic::generate_pcb(700, 500, 0x5A17);
+        let sharp = om_stitch::synthetic::crop_tile(&board, 350.0, 250.0, 320, 240, 0.0, 1.0, 1.0);
+        // Blurred copy of the same view (3×3 box blur, twice).
+        let mut blurry = sharp.rgba.clone();
+        let (w, h) = (sharp.width as usize, sharp.height as usize);
+        for _ in 0..2 {
+            let src = blurry.clone();
+            for y in 0..h {
+                for x in 0..w {
+                    for c in 0..3 {
+                        let mut sum = 0u32;
+                        let mut n = 0u32;
+                        for dy in -1i32..=1 {
+                            for dx in -1i32..=1 {
+                                let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                                let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                                sum += src[(yy * w + xx) * 4 + c] as u32;
+                                n += 1;
+                            }
+                        }
+                        blurry[(y * w + x) * 4 + c] = (sum / n) as u8;
+                    }
+                }
+            }
+        }
+        let blurry_frame = Frame::new(
+            "test",
+            1,
+            1,
+            sharp.width,
+            sharp.height,
+            PixelFormat::Rgba8,
+            Bytes::from(blurry),
+        );
+        let sharp_frame = frame_from_stitch(&sharp);
+
+        let mut st = BoardScanState::new();
+        st.enter_mode();
+        let p0 = st.capture_tile(&blurry_frame).unwrap();
+        assert_eq!(p0.index, 0);
+        assert_eq!(capture_report(BoardSide::Front, 1, &p0).0, "Front side · first tile captured");
+
+        // Same position, sharper: accepted as a sharpness upgrade.
+        let p1 = st
+            .capture_tile(&sharp_frame)
+            .unwrap_or_else(|e| panic!("sharp upgrade rejected: {e}"));
+        assert_eq!(p1.method, om_stitch::AlignmentMethod::SharpnessUpgrade);
+        let (title, detail) = capture_report(BoardSide::Front, 2, &p1);
+        assert_eq!(title, "Front side · sharper tile 2 merged");
+        assert!(detail.contains("sharper pixels"));
+        assert_eq!(st.tile_count(BoardSide::Front), 2);
+    }
+
 }
