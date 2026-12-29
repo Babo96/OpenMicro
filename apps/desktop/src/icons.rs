@@ -41,6 +41,7 @@ pub enum Icon {
     Arrow,
     Pin,
     Trace,
+    AutoTrace,
     Undo,
     Redo,
 }
@@ -308,6 +309,16 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke_w
             poly(&[(2.4, 11.4), (6.0, 6.0), (9.6, 9.6), (13.6, 4.0)]);
             dot(2.4, 11.4, 1.3);
             dot(13.6, 4.0, 1.3);
+        }
+        Icon::AutoTrace => {
+            // Straight-segment trace with corner nodes plus an auto spark.
+            poly(&[(2.2, 11.8), (6.4, 11.8), (9.6, 5.2), (13.8, 5.2)]);
+            dot(2.2, 11.8, 1.2);
+            dot(6.4, 11.8, 1.2);
+            dot(9.6, 5.2, 1.2);
+            dot(13.8, 5.2, 1.2);
+            line((3.4, 2.0), (3.4, 6.0));
+            line((1.4, 4.0), (5.4, 4.0));
         }
         Icon::Undo => {
             poly(&[(5.0, 5.0), (2.2, 7.8), (5.0, 10.6)]);

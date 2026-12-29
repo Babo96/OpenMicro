@@ -109,6 +109,7 @@ pub fn popout_shortcut(key: Key, modifiers: Modifiers) -> Option<PopoutAction> {
         Key::A => PopoutAction::Tool(Tool::Arrow),
         Key::P => PopoutAction::Tool(Tool::Pin),
         Key::G => PopoutAction::Tool(Tool::Trace),
+        Key::D => PopoutAction::Tool(Tool::AutoTrace),
         Key::M => PopoutAction::Tool(Tool::QuickCaliper),
         Key::C => PopoutAction::ToggleCalibration,
         Key::K => PopoutAction::PinLast,
@@ -138,6 +139,7 @@ const POPOUT_PLAIN_KEYS: &[Key] = &[
     Key::A,
     Key::P,
     Key::G,
+    Key::D,
     Key::M,
     Key::C,
     Key::K,
@@ -317,6 +319,7 @@ mod tests {
             (Key::A, PopoutAction::Tool(Tool::Arrow)),
             (Key::P, PopoutAction::Tool(Tool::Pin)),
             (Key::G, PopoutAction::Tool(Tool::Trace)),
+            (Key::D, PopoutAction::Tool(Tool::AutoTrace)),
             (Key::M, PopoutAction::Tool(Tool::QuickCaliper)),
         ];
         for (key, action) in cases {

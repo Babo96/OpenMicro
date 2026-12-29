@@ -252,6 +252,9 @@ struct CanvasZoom<'a> {
 struct CanvasMarkup<'a> {
     markup: &'a mut StillMarkup,
     full_dims: [u32; 2],
+    /// Preview RGBA pixels (preview dims = `view_canvas` img_w/img_h) for
+    /// Auto trace detection.
+    pixels: Option<&'a [u8]>,
 }
 
 /// Paint `tex` inside `rect` with fit / wheel-zoom-toward-cursor / drag pan +
@@ -354,7 +357,7 @@ fn view_canvas(
     }
     let tr_in = make_tr(*view.zoom, *view.pan_x, *view.pan_y);
     let consumed = if let Some(cm) = markup.as_mut() {
-        still_marking_ui::canvas_input(&resp, pointer, &tr_in, cm.markup, &blocks)
+        still_marking_ui::canvas_input(&resp, pointer, &tr_in, cm.markup, &blocks, cm.pixels)
     } else {
         still_marking_ui::StillInput::default()
     };
@@ -628,6 +631,18 @@ impl OpenMicroApp {
     fn refresh_library(&mut self) {
         self.library.refresh();
         self.library_ui.prune_thumbs(&self.library.thumbs);
+    }
+
+    /// Drain a pending Auto trace notice from a still markup into a toast.
+    fn drain_auto_trace_toast(&mut self, markup: &mut StillMarkup) {
+        if let Some(n) = markup.take_auto_trace_notice() {
+            let kind = if n.success {
+                ToastKind::Success
+            } else {
+                ToastKind::Warning
+            };
+            self.toast(kind, n.title, Some(n.detail));
+        }
     }
 
     /// Save-As export of a still viewer's markings log via rfd + toast.
@@ -1896,6 +1911,7 @@ impl OpenMicroApp {
                     let tex = slot.as_ref().map(|(_, _, t)| t);
                     let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
                     let full_dims = v.full_dims_for_view(v.view).unwrap_or([w, h]);
+                    let pixels = Some(pv.rgba.as_slice());
                     {
                         let markup = if is_front {
                             &mut v.markups.front
@@ -1918,7 +1934,11 @@ impl OpenMicroApp {
                                 h,
                                 &mut zoom,
                                 "board_front",
-                                Some(CanvasMarkup { markup, full_dims }),
+                                Some(CanvasMarkup {
+                                    markup,
+                                    full_dims,
+                                    pixels,
+                                }),
                             );
                         } else {
                             view_canvas(
@@ -1930,7 +1950,11 @@ impl OpenMicroApp {
                                 h,
                                 &mut zoom,
                                 "board_back",
-                                Some(CanvasMarkup { markup, full_dims }),
+                                Some(CanvasMarkup {
+                                    markup,
+                                    full_dims,
+                                    pixels,
+                                }),
                             );
                         }
                     }
@@ -1966,6 +1990,14 @@ impl OpenMicroApp {
                             ),
                             csv,
                         ));
+                    }
+                    {
+                        let markup = if is_front {
+                            &mut v.markups.front
+                        } else {
+                            &mut v.markups.back
+                        };
+                        self.drain_auto_trace_toast(markup);
                     }
                     v.persist_markups();
                     let fname = side_img.as_ref().map(|s| file_name_of(Path::new(&s.path))).unwrap_or_default();
@@ -2132,6 +2164,7 @@ impl OpenMicroApp {
                                 al.map(|a| a.rotation_deg).unwrap_or(0.0),
                                 al.map(|a| a.scale).unwrap_or(1.0),
                             );
+                            let pixels = v.overlay.as_ref().map(|(_, im)| im.rgba.as_slice());
                             {
                                 let markup = &mut v.markups.aligned;
                                 let mut zoom = CanvasZoom {
@@ -2149,7 +2182,11 @@ impl OpenMicroApp {
                                     h,
                                     &mut zoom,
                                     "board_aligned",
-                                    Some(CanvasMarkup { markup, full_dims }),
+                                    Some(CanvasMarkup {
+                                        markup,
+                                        full_dims,
+                                        pixels,
+                                    }),
                                 );
                             }
                             let (z, px, py) = (v.zoom, v.pan_x, v.pan_y);
@@ -2181,6 +2218,7 @@ impl OpenMicroApp {
                                     csv,
                                 ));
                             }
+                            self.drain_auto_trace_toast(&mut v.markups.aligned);
                             v.persist_markups();
                         }
                         (_, Err(e)) => {
@@ -2339,6 +2377,7 @@ impl OpenMicroApp {
                     let tex = self.library_ui.image.as_ref().map(|(_, _, t)| t);
                     let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
                     let full_dims = v.full_dims();
+                    let pixels = Some(pv.rgba.as_slice());
                     {
                         let markup = &mut v.markup;
                         let mut zoom = CanvasZoom {
@@ -2356,7 +2395,11 @@ impl OpenMicroApp {
                             ph,
                             &mut zoom,
                             "image_viewer",
-                            Some(CanvasMarkup { markup, full_dims }),
+                            Some(CanvasMarkup {
+                                markup,
+                                full_dims,
+                                pixels,
+                            }),
                         );
                     }
                     let (z, px, py) = (v.zoom, v.pan_x, v.pan_y);
@@ -2393,6 +2436,7 @@ impl OpenMicroApp {
                             csv,
                         ));
                     }
+                    self.drain_auto_trace_toast(&mut v.markup);
                     v.persist_markup();
                     caption = format!(
                         "{}×{} px · {} · {}",

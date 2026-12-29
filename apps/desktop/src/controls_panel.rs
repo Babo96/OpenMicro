@@ -1890,6 +1890,7 @@ fn tool_icon(tool: Tool) -> Icon {
         Tool::Arrow => Icon::Arrow,
         Tool::Pin => Icon::Pin,
         Tool::Trace => Icon::Trace,
+        Tool::AutoTrace => Icon::AutoTrace,
         Tool::QuickCaliper => Icon::Caliper,
     }
 }

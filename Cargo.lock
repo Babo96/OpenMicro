@@ -2738,6 +2738,7 @@ dependencies = [
  "om-image",
  "om-measure",
  "om-stitch",
+ "om-trace",
  "rfd",
  "serde",
  "serde_json",

@@ -525,6 +525,7 @@ impl OpenMicroApp {
                     Key::A,
                     Key::P,
                     Key::G,
+                    Key::D,
                     Key::Delete,
                     Key::Backspace,
                 ]);
@@ -586,6 +587,11 @@ impl OpenMicroApp {
                     Key::G => {
                         let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Trace));
                     }
+                    Key::D => {
+                        let _ = self
+                            .library
+                            .mutate_still_markup(|m| m.set_tool(Tool::AutoTrace));
+                    }
                     Key::Q => {
                         let _ = self
                             .library
@@ -640,6 +646,7 @@ impl OpenMicroApp {
             Key::A,
             Key::P,
             Key::G,
+            Key::D,
             Key::C,
             Key::K,
             Key::Z,
@@ -674,6 +681,7 @@ impl OpenMicroApp {
                 Key::A => self.set_tool(Tool::Arrow),
                 Key::P => self.set_tool(Tool::Pin),
                 Key::G => self.set_tool(Tool::Trace),
+                Key::D => self.set_tool(Tool::AutoTrace),
                 Key::C => self.toggle_calibration_window(),
                 Key::K => self.pin_last_measurement(),
                 Key::Delete | Key::Backspace => self.delete_selected_marking(),
