@@ -891,10 +891,7 @@ fn overlay_toolbar_geom(rect: Rect, hud_width: Option<f32>) -> (Rect, Option<Rec
 pub fn trace_swatch_popover_geom(hud: Rect) -> Rect {
     let w = 180.0;
     let h = 38.0;
-    Rect::from_center_size(
-        pos2(hud.center().x, hud.top() - 6.0 - h * 0.5),
-        vec2(w, h),
-    )
+    Rect::from_min_size(pos2(hud.left(), hud.top() - 6.0 - h), vec2(w, h))
 }
 
 // ---------------------------------------------------------------------------

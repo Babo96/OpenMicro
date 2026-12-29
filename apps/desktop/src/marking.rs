@@ -87,7 +87,7 @@ impl Tool {
             Tool::Arrow => "Arrow: drag from the tail to the point you want to call out",
             Tool::Pin => "Pin: click to drop a pin dot",
             Tool::Trace => {
-                "Trace: click points · Enter finish · Backspace undo point · Esc cancel · Shift free angle"
+                "Trace: click points · Enter finish · Backspace undo point · Esc cancel · Shift = free angle"
             }
             Tool::QuickCaliper => {
                 "Quick Caliper: click two points · click again for the next · K pins · Esc cancels"

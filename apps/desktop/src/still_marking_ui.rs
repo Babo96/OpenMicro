@@ -99,10 +99,11 @@ pub fn trace_swatch_popover_geom(canvas: Rect) -> Rect {
     let hud = trace_hud_geom(canvas);
     let w = 180.0_f32.min((canvas.width() - 16.0).max(160.0));
     let h = 38.0;
-    Rect::from_center_size(
-        pos2(canvas.center().x, hud.top() - 6.0 - h * 0.5),
-        vec2(w, h),
-    )
+    let x = hud
+        .left()
+        .min(canvas.right() - 4.0 - w)
+        .max(canvas.left() + 4.0);
+    Rect::from_min_size(pos2(x, hud.top() - 6.0 - h), vec2(w, h))
 }
 
 /// Layers popover rectangle, anchored above the toolbar (or above the Trace
@@ -1390,5 +1391,9 @@ pub fn ui_still_overlay(
     ui_layers_panel(ui, p, canvas, markup);
     ui_selection_editor(ui, p, canvas, markup);
     ui_text_entry(&ctx, &tr, canvas, markup);
+    // The overlay widgets were placed with explicit rects; leave the parent
+    // layout cursor at the canvas bottom so the caption stays below the canvas
+    // instead of drifting up into the floating toolbar/HUD.
+    ui.advance_cursor_after_rect(canvas);
     events
 }
