@@ -516,6 +516,15 @@ impl OpenMicroApp {
                     Key::Delete,
                     Key::Backspace,
                 ]);
+                let trace_armed = self
+                    .library
+                    .still_markup()
+                    .map(|m| m.tool == Tool::Trace && m.text_entry.is_none())
+                    .unwrap_or(false);
+                if trace_armed {
+                    keys.push(Key::Q);
+                    keys.push(Key::Enter);
+                }
             }
             let pressed: Vec<Key> = ctx.input_mut(|i| {
                 keys.iter()
@@ -564,6 +573,16 @@ impl OpenMicroApp {
                     }
                     Key::G => {
                         let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Trace));
+                    }
+                    Key::Q => {
+                        let _ = self
+                            .library
+                            .mutate_still_markup(|m| m.trace.cycle_snap());
+                    }
+                    Key::Enter => {
+                        let _ = self
+                            .library
+                            .mutate_still_markup(|m| m.finish_trace_path());
                     }
                     Key::Delete | Key::Backspace => {
                         let _ = self.library.mutate_still_markup(|m| m.delete_selected());
@@ -647,6 +666,19 @@ impl OpenMicroApp {
                 Key::K => self.pin_last_measurement(),
                 Key::Delete | Key::Backspace => self.delete_selected_marking(),
                 _ => {}
+            }
+        }
+
+        // Trace tool: Q cycles the snap mode, Enter finishes the open path
+        // (never consumed when Trace is not armed / a text field is focused).
+        if self.mark.tool == Tool::Trace && self.mark.text_entry.is_none() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Q)) {
+                self.mark.trace.cycle_snap();
+            }
+            if self.mark.trace_path_open()
+                && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            {
+                self.mark.finish_trace_path();
             }
         }
 
@@ -1057,7 +1089,13 @@ impl OpenMicroApp {
     }
 
     pub fn cancel_tool(&mut self) {
-        self.mark.escape();
+        if self.mark.tool != Tool::Select {
+            // Switching to Select cancels an open Trace path / closes the
+            // swatch popover (V always returns to Select, as before).
+            self.mark.set_tool(Tool::Select);
+        } else {
+            self.mark.escape();
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1075,18 +1113,29 @@ impl OpenMicroApp {
     }
 
     pub fn undo_marking(&mut self) {
+        if self.mark.trace_path_open() {
+            self.mark.undo_trace_point();
+            return;
+        }
         if self.mark.undo() {
             self.toast(ToastKind::Info, "Undo", None);
         }
     }
 
     pub fn redo_marking(&mut self) {
+        if self.mark.trace_path_open() {
+            return;
+        }
         if self.mark.redo() {
             self.toast(ToastKind::Info, "Redo", None);
         }
     }
 
     pub fn delete_selected_marking(&mut self) {
+        if self.mark.trace_path_open() {
+            self.mark.undo_trace_point();
+            return;
+        }
         if self.mark.selected_annotation.is_some() {
             if self.mark.delete_selected() {
                 self.toast(ToastKind::Info, "Marking deleted", Some("⌘Z restores it.".into()));

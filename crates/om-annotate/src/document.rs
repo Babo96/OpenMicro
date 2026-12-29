@@ -295,12 +295,24 @@ impl AnnotationDocument {
         badge: Option<u32>,
         auto_badge: bool,
     ) -> u64 {
+        self.add_internal_colored(kind, text, badge, auto_badge, None)
+    }
+
+    fn add_internal_colored(
+        &mut self,
+        kind: AnnotationKind,
+        text: Option<String>,
+        badge: Option<u32>,
+        auto_badge: bool,
+        color_override: Option<[u8; 3]>,
+    ) -> u64 {
         self.push_undo();
         let layer_id = self.ensure_active_layer_raw();
-        let color = self
-            .layer(layer_id)
-            .map(|l| l.color)
-            .unwrap_or(DEFAULT_INK);
+        let color = color_override.unwrap_or_else(|| {
+            self.layer(layer_id)
+                .map(|l| l.color)
+                .unwrap_or(DEFAULT_INK)
+        });
         let badge = if auto_badge {
             let b = self.next_badge;
             self.next_badge = self.next_badge.saturating_add(1);
@@ -432,6 +444,44 @@ impl AnnotationDocument {
     /// Add a freehand or click-polyline trace.
     pub fn add_trace(&mut self, points: Vec<[f32; 2]>) -> u64 {
         self.add_internal(AnnotationKind::Trace { points }, None, None, false)
+    }
+
+    /// Add a trace with an explicit ink colour (one undo snapshot). The active
+    /// layer's default ink is left untouched.
+    pub fn add_trace_with_color(&mut self, points: Vec<[f32; 2]>, color: [u8; 3]) -> u64 {
+        self.add_internal_colored(
+            AnnotationKind::Trace { points },
+            None,
+            None,
+            false,
+            Some(color),
+        )
+    }
+
+    /// Replace the points of an existing trace in one undo snapshot. Returns
+    /// `false` when the id is not a trace or the points are unchanged.
+    pub fn update_trace_points(&mut self, id: u64, points: Vec<[f32; 2]>) -> bool {
+        let Some(current) = self.annotation(id) else {
+            return false;
+        };
+        match &current.kind {
+            AnnotationKind::Trace { points: existing } => {
+                if *existing == points {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        self.push_undo();
+        let Some(a) = self.annotation_mut(id) else {
+            return false;
+        };
+        if let AnnotationKind::Trace { points: p } = &mut a.kind {
+            *p = points;
+            true
+        } else {
+            false
+        }
     }
 
     /// All annotations across layers in layer order.

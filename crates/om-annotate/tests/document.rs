@@ -421,3 +421,53 @@ fn serde_json_is_reimportable_after_reopen_and_continues_numbering() {
     let second = reopened.add_callout([1.0, 1.0], "second", [0.0, 0.0]);
     assert_eq!(reopened.annotation(second).unwrap().badge, Some(2));
 }
+
+#[test]
+fn add_trace_with_color_is_one_undo_and_keeps_layer_ink() {
+    let mut doc = doc_with_layer();
+    let layer_ink = doc.layer(doc.active_layer_id.unwrap()).unwrap().color;
+    let depth = doc.undo_depth();
+    let id = doc.add_trace_with_color(vec![[0.0, 0.0], [10.0, 0.0]], palette::CORAL);
+    assert_eq!(doc.undo_depth(), depth + 1, "single snapshot");
+    let ann = doc.annotation(id).unwrap();
+    assert_eq!(ann.color, palette::CORAL);
+    assert_eq!(doc.layer(doc.active_layer_id.unwrap()).unwrap().color, layer_ink);
+    assert!(matches!(&ann.kind, AnnotationKind::Trace { points } if points.len() == 2));
+    // Serialization keeps the explicit colour and points.
+    let back = AnnotationDocument::from_json(&doc.to_json().unwrap()).unwrap();
+    let ann = back.annotation(id).unwrap();
+    assert_eq!(ann.color, palette::CORAL);
+    assert!(matches!(&ann.kind, AnnotationKind::Trace { points } if points[1] == [10.0, 0.0]));
+    // A single undo removes the whole trace.
+    assert!(doc.undo());
+    assert!(doc.annotation(id).is_none());
+    assert_eq!(doc.undo_depth(), depth);
+}
+
+#[test]
+fn update_trace_points_is_single_undo_and_rejects_non_traces_or_noops() {
+    let mut doc = doc_with_layer();
+    let id = doc.add_trace(vec![[0.0, 0.0], [10.0, 0.0]]);
+    let callout = doc.add_callout([5.0, 5.0], "x", [1.0, 1.0]);
+    let depth = doc.undo_depth();
+    // Extending is one snapshot.
+    assert!(doc.update_trace_points(id, vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    assert_eq!(doc.undo_depth(), depth + 1);
+    match &doc.annotation(id).unwrap().kind {
+        AnnotationKind::Trace { points } => assert_eq!(points.len(), 3),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Identical points are a no-op (no snapshot, false).
+    assert!(!doc.update_trace_points(id, vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    assert_eq!(doc.undo_depth(), depth + 1);
+    // Non-trace ids and missing ids are rejected.
+    assert!(!doc.update_trace_points(callout, vec![[0.0, 0.0], [1.0, 1.0]]));
+    assert!(!doc.update_trace_points(9999, vec![[0.0, 0.0], [1.0, 0.0]]));
+    assert_eq!(doc.undo_depth(), depth + 1);
+    // One undo restores the original points.
+    assert!(doc.undo());
+    match &doc.annotation(id).unwrap().kind {
+        AnnotationKind::Trace { points } => assert_eq!(points, &vec![[0.0, 0.0], [10.0, 0.0]]),
+        other => panic!("unexpected {other:?}"),
+    }
+}

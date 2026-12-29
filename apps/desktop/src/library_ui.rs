@@ -430,7 +430,8 @@ fn view_canvas(
     if let Some(cm) = markup.as_mut() {
         still_marking_ui::paint_annotations(&painter, &tr, cm.markup);
         let ptr_in = pointer.filter(|p| tr.img_rect().contains(*p));
-        still_marking_ui::paint_pending(&painter, &tr, cm.markup, ptr_in);
+        let shift = ui.input(|i| i.modifiers.shift);
+        still_marking_ui::paint_pending(&painter, &tr, cm.markup, ptr_in, shift);
     }
 
     // Floating zoom controls, bottom-right of the canvas.

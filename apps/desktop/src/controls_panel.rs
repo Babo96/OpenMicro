@@ -13,7 +13,9 @@ use crate::app::{OpenMicroApp, RailTab, Workspace};
 use crate::dock::{annotation_type_label, measurement_type_label};
 use crate::focus_helper::{paint_focus_bars, FocusTrend};
 use crate::icons::{self, Icon};
-use crate::marking::{ink_color, CaliperKind, TolMode, Tool};
+use crate::marking::{
+    ink_color, trace_ink_hex, CaliperKind, TolMode, Tool, TRACE_PALETTE, TRACE_PALETTE_NAMES,
+};
 use crate::recording::{self, RecordOptions};
 use crate::session::{format_fps, SessionStatus};
 use crate::theme::{self, alpha, overlay, Palette};
@@ -1315,7 +1317,9 @@ impl OpenMicroApp {
             .unwrap_or_else(|| "—".to_string());
         let ink = ink_color(&ann);
         let is_callout = matches!(ann.kind, AnnotationKind::Callout { .. });
+        let is_trace = matches!(ann.kind, AnnotationKind::Trace { .. });
         let mut delete = false;
+        let mut picked_color: Option<[u8; 3]> = None;
 
         theme::card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1337,6 +1341,38 @@ impl OpenMicroApp {
             });
             ui.add_space(4.0);
             kv_row(ui, p, "Layer", &layer_name);
+            if is_trace {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Ink").size(11.0).color(p.text_dim));
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    for (i, rgb) in TRACE_PALETTE.iter().enumerate() {
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                        let col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                        ui.painter().rect_filled(rect, CornerRadius::same(4), col);
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(4),
+                            Stroke::new(1.0, p.line),
+                            egui::StrokeKind::Inside,
+                        );
+                        if ann.color == *rgb {
+                            ui.painter().rect_stroke(
+                                rect.expand(2.0),
+                                CornerRadius::same(5),
+                                Stroke::new(1.6, p.accent),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        let tip = format!("{} · {}", TRACE_PALETTE_NAMES[i], trace_ink_hex(*rgb));
+                        if resp.on_hover_text(tip).clicked() {
+                            picked_color = Some(*rgb);
+                        }
+                    }
+                });
+            }
             if let Some(b) = ann.badge {
                 kv_row(ui, p, "Badge", &format!("#{b}"));
             }
@@ -1396,6 +1432,9 @@ impl OpenMicroApp {
             });
         });
 
+        if let Some(rgb) = picked_color {
+            self.mark.annotations.update_annotation_style(id, Some(rgb), None);
+        }
         if delete && self.mark.delete_selected() {
             self.toast(
                 ToastKind::Info,
