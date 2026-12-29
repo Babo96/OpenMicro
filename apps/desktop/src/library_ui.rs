@@ -21,6 +21,8 @@ use crate::library::{
     format_bytes, pretty_stamp, stamp_from_system_time, BoardSideView, GalleryEntry, LibraryFilter,
     LibraryViewer, OverlayKey, ThumbnailLoader,
 };
+use crate::still_marking::{StillMarkup, StillTransform};
+use crate::still_marking_ui;
 use crate::theme::{self, alpha, Palette};
 use crate::widgets::{self, ToastKind};
 
@@ -208,6 +210,26 @@ fn file_name_of(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// Safe file-name fragment for exported marking CSVs.
+fn sanitize_export_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "marks".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn short_date(stamp: &str) -> String {
     // "YYYY-MM-DD HH:MM" from "YYYYMMDD_HHMMSS".
     let pretty = pretty_stamp(stamp);
@@ -225,9 +247,18 @@ struct CanvasZoom<'a> {
     fit: &'a mut bool,
 }
 
+/// Markup state passed into the canvas so interactions and annotations are
+/// handled in the same transform as the image painting.
+struct CanvasMarkup<'a> {
+    markup: &'a mut StillMarkup,
+    full_dims: [u32; 2],
+}
+
 /// Paint `tex` inside `rect` with fit / wheel-zoom-toward-cursor / drag pan +
-/// floating − / % / + / Fit controls. `rect` must already be allocated by the
-/// caller (this registers the interaction on it).
+/// floating − / % / + / Fit controls. When `markup` is present it also routes
+/// canvas pointer input to the annotation state, paints annotations/pending
+/// gestures above the image and keeps primary drags for drawing tools (pan stays
+/// on middle drag / Select).
 #[allow(clippy::too_many_arguments)]
 fn view_canvas(
     ui: &mut Ui,
@@ -238,6 +269,7 @@ fn view_canvas(
     img_h: u32,
     view: &mut CanvasZoom<'_>,
     id_salt: &str,
+    mut markup: Option<CanvasMarkup<'_>>,
 ) {
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point().max(0.5);
@@ -285,7 +317,62 @@ fn view_canvas(
             }
         }
     }
-    if resp.dragged_by(PointerButton::Primary) {
+
+    // Floating zoom control geometry (also blocked from markup clicks).
+    let h = 24.0;
+    let y = rect.bottom() - 10.0 - h;
+    let right = rect.right() - 10.0;
+    let fit_rect = Rect::from_min_size(pos2(right - 36.0, y), vec2(36.0, h));
+    let plus_rect = Rect::from_min_size(pos2(fit_rect.left() - 4.0 - 24.0, y), vec2(24.0, h));
+    let pct_rect = Rect::from_min_size(pos2(plus_rect.left() - 4.0 - 50.0, y), vec2(50.0, h));
+    let minus_rect = Rect::from_min_size(pos2(pct_rect.left() - 4.0 - 24.0, y), vec2(24.0, h));
+    let zoom_cluster = Rect::from_min_max(
+        pos2(minus_rect.left(), y),
+        pos2(fit_rect.right(), y + h),
+    );
+
+    let preview_dims = [img_w.max(1), img_h.max(1)];
+    let full_dims = markup
+        .as_ref()
+        .map(|m| m.full_dims)
+        .unwrap_or(preview_dims);
+    let make_tr = |zoom: f32, pan_x: f32, pan_y: f32| {
+        StillTransform::new(
+            rect,
+            vec2(pan_x, pan_y),
+            preview_dims,
+            full_dims,
+            zoom,
+        )
+    };
+
+    // ---- Markup input (before pan so draw drags are not eaten) ------------
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let mut blocks = vec![zoom_cluster.expand(3.0)];
+    if let Some(cm) = markup.as_ref() {
+        blocks.extend(still_marking_ui::overlay_blocks(rect, cm.markup));
+    }
+    let tr_in = make_tr(*view.zoom, *view.pan_x, *view.pan_y);
+    let consumed = if let Some(cm) = markup.as_mut() {
+        still_marking_ui::canvas_input(&resp, pointer, &tr_in, cm.markup, &blocks)
+    } else {
+        still_marking_ui::StillInput::default()
+    };
+    let over_ui = pointer
+        .map(|p| blocks.iter().any(|r| r.contains(p)))
+        .unwrap_or(false);
+
+    // Pan: middle drag always; primary drag only in Select (and not consumed).
+    let primary_pans = markup
+        .as_ref()
+        .map(|cm| cm.markup.tool == crate::marking::Tool::Select)
+        .unwrap_or(true);
+    let pan_drag = resp.dragged_by(PointerButton::Middle)
+        || (resp.dragged_by(PointerButton::Primary)
+            && !consumed.drag_consumed
+            && primary_pans
+            && !over_ui);
+    if pan_drag {
         let d = resp.drag_delta();
         if d != Vec2::ZERO {
             *view.pan_x += d.x;
@@ -293,21 +380,30 @@ fn view_canvas(
             *view.fit = false;
         }
     }
-    if resp.double_clicked() {
+    if resp.double_clicked() && !consumed.double_click_consumed {
         *view.fit = true;
     }
     if resp.hovered() {
-        ctx.set_cursor_icon(if resp.dragged() {
+        let drawing = markup
+            .as_ref()
+            .map(|cm| cm.markup.tool != crate::marking::Tool::Select)
+            .unwrap_or(false);
+        let icon = if drawing {
+            CursorIcon::Crosshair
+        } else if resp.dragged() {
             CursorIcon::Grabbing
         } else {
             CursorIcon::Grab
-        });
+        };
+        ctx.set_cursor_icon(icon);
     }
+
+    // ---- Final transform for painting -------------------------------------
+    let tr = make_tr(*view.zoom, *view.pan_x, *view.pan_y);
 
     // Image (or placeholder).
     if let Some(tex) = tex {
-        let size = vec2(iw * *view.zoom, ih * *view.zoom);
-        let img_rect = Rect::from_center_size(rect.center() + vec2(*view.pan_x, *view.pan_y), size);
+        let img_rect = tr.img_rect();
         painter.image(
             tex.id(),
             img_rect,
@@ -330,15 +426,14 @@ fn view_canvas(
         );
     }
 
-    // Floating zoom controls, bottom-right of the canvas.
-    let h = 24.0;
-    let y = rect.bottom() - 10.0 - h;
-    let right = rect.right() - 10.0;
-    let fit_rect = Rect::from_min_size(pos2(right - 36.0, y), vec2(36.0, h));
-    let plus_rect = Rect::from_min_size(pos2(fit_rect.left() - 4.0 - 24.0, y), vec2(24.0, h));
-    let pct_rect = Rect::from_min_size(pos2(plus_rect.left() - 4.0 - 50.0, y), vec2(50.0, h));
-    let minus_rect = Rect::from_min_size(pos2(pct_rect.left() - 4.0 - 24.0, y), vec2(24.0, h));
+    // Annotations + in-progress gesture above the still image.
+    if let Some(cm) = markup.as_mut() {
+        still_marking_ui::paint_annotations(&painter, &tr, cm.markup);
+        let ptr_in = pointer.filter(|p| tr.img_rect().contains(*p));
+        still_marking_ui::paint_pending(&painter, &tr, cm.markup, ptr_in);
+    }
 
+    // Floating zoom controls, bottom-right of the canvas.
     let minus_resp = ui.interact(
         minus_rect,
         ui.scope_id().with(("om_lib_zoom_out", id_salt)),
@@ -532,6 +627,32 @@ impl OpenMicroApp {
     fn refresh_library(&mut self) {
         self.library.refresh();
         self.library_ui.prune_thumbs(&self.library.thumbs);
+    }
+
+    /// Save-As export of a still viewer's markings log via rfd + toast.
+    fn export_still_markings_csv(&mut self, default_name: &str, csv: &str) {
+        let dir = self.library.root.clone();
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export markings CSV")
+            .set_directory(&dir)
+            .set_file_name(default_name)
+            .add_filter("CSV", &["csv"])
+            .save_file()
+        else {
+            return;
+        };
+        let rows = csv.lines().count().saturating_sub(1);
+        match std::fs::write(&path, csv) {
+            Ok(()) => self.toast(
+                ToastKind::Success,
+                format!(
+                    "Exported {rows} mark{}",
+                    if rows == 1 { "" } else { "s" }
+                ),
+                Some(path.display().to_string()),
+            ),
+            Err(e) => self.toast(ToastKind::Error, "CSV export failed", Some(e.to_string())),
+        }
     }
 
     /// Left context panel for the Library rail tab (and Analysis workspace).
@@ -1578,6 +1699,7 @@ impl OpenMicroApp {
         let p = self.palette();
         let ctx = ui.ctx().clone();
         let mut action = BoardAction::None;
+        let mut export_request: Option<(String, String)> = None;
         if v.poll() {
             ctx.request_repaint();
         }
@@ -1655,6 +1777,13 @@ impl OpenMicroApp {
                             theme::chip(ui, "Not aligned", p.text_faint, p.raised);
                         }
                         theme::chip(ui, v.record.sides_label(), p.text, p.raised);
+                        if let Some(err) = &v.active_markup().last_save_error {
+                            theme::chip(ui, "Markings not saved", p.warning, alpha(p.warning, 24))
+                                .on_hover_text(err.clone());
+                        }
+                        if let Some(status) = v.active_markup().status_chip() {
+                            theme::chip(ui, &status, p.text_dim, p.raised);
+                        }
                     });
                 });
                 ui.add_space(8.0);
@@ -1765,17 +1894,79 @@ impl OpenMicroApp {
                     }
                     let tex = slot.as_ref().map(|(_, _, t)| t);
                     let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
-                    let mut zoom = CanvasZoom {
-                        zoom: &mut v.zoom,
-                        pan_x: &mut v.pan_x,
-                        pan_y: &mut v.pan_y,
-                        fit: &mut v.fit,
-                    };
-                    if is_front {
-                        view_canvas(ui, &p, rect, tex, w, h, &mut zoom, "board_front");
-                    } else {
-                        view_canvas(ui, &p, rect, tex, w, h, &mut zoom, "board_back");
+                    let full_dims = v.full_dims_for_view(v.view).unwrap_or([w, h]);
+                    {
+                        let markup = if is_front {
+                            &mut v.markups.front
+                        } else {
+                            &mut v.markups.back
+                        };
+                        let mut zoom = CanvasZoom {
+                            zoom: &mut v.zoom,
+                            pan_x: &mut v.pan_x,
+                            pan_y: &mut v.pan_y,
+                            fit: &mut v.fit,
+                        };
+                        if is_front {
+                            view_canvas(
+                                ui,
+                                &p,
+                                rect,
+                                tex,
+                                w,
+                                h,
+                                &mut zoom,
+                                "board_front",
+                                Some(CanvasMarkup { markup, full_dims }),
+                            );
+                        } else {
+                            view_canvas(
+                                ui,
+                                &p,
+                                rect,
+                                tex,
+                                w,
+                                h,
+                                &mut zoom,
+                                "board_back",
+                                Some(CanvasMarkup { markup, full_dims }),
+                            );
+                        }
                     }
+                    let (z, px, py) = (v.zoom, v.pan_x, v.pan_y);
+                    let mut csv_out: Option<String> = None;
+                    {
+                        let markup = if is_front {
+                            &mut v.markups.front
+                        } else {
+                            &mut v.markups.back
+                        };
+                        let events = still_marking_ui::ui_still_overlay(
+                            ui,
+                            &p,
+                            rect,
+                            [w, h],
+                            full_dims,
+                            z,
+                            px,
+                            py,
+                            markup,
+                        );
+                        if events.export_csv {
+                            csv_out = Some(markup.doc.marking_log_csv());
+                        }
+                    }
+                    if let Some(csv) = csv_out {
+                        export_request = Some((
+                            format!(
+                                "markings_{}_{}.csv",
+                                sanitize_export_name(&v.record.name),
+                                crate::library::utc_now_stamp()
+                            ),
+                            csv,
+                        ));
+                    }
+                    v.persist_markups();
                     let fname = side_img.as_ref().map(|s| file_name_of(Path::new(&s.path))).unwrap_or_default();
                     caption = format!("{side_label} · {w}×{h} · {fname}");
                     caption_full = format!(
@@ -1920,13 +2111,9 @@ impl OpenMicroApp {
                                 .as_ref()
                                 .map(|(_, _, t)| t);
                             let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
-                            let mut zoom = CanvasZoom {
-                                zoom: &mut v.zoom,
-                                pan_x: &mut v.pan_x,
-                                pan_y: &mut v.pan_y,
-                                fit: &mut v.fit,
-                            };
-                            view_canvas(ui, &p, rect, tex, w, h, &mut zoom, "board_aligned");
+                            let full_dims = v
+                                .full_dims_for_view(BoardSideView::Aligned)
+                                .unwrap_or([w, h]);
                             let al = v.record.alignment.as_ref();
                             caption = format!(
                                 "Aligned overlay · {} · conf {:.2} · back opacity {:.0}%{}",
@@ -1944,6 +2131,56 @@ impl OpenMicroApp {
                                 al.map(|a| a.rotation_deg).unwrap_or(0.0),
                                 al.map(|a| a.scale).unwrap_or(1.0),
                             );
+                            {
+                                let markup = &mut v.markups.aligned;
+                                let mut zoom = CanvasZoom {
+                                    zoom: &mut v.zoom,
+                                    pan_x: &mut v.pan_x,
+                                    pan_y: &mut v.pan_y,
+                                    fit: &mut v.fit,
+                                };
+                                view_canvas(
+                                    ui,
+                                    &p,
+                                    rect,
+                                    tex,
+                                    w,
+                                    h,
+                                    &mut zoom,
+                                    "board_aligned",
+                                    Some(CanvasMarkup { markup, full_dims }),
+                                );
+                            }
+                            let (z, px, py) = (v.zoom, v.pan_x, v.pan_y);
+                            let mut csv_out: Option<String> = None;
+                            {
+                                let markup = &mut v.markups.aligned;
+                                let events = still_marking_ui::ui_still_overlay(
+                                    ui,
+                                    &p,
+                                    rect,
+                                    [w, h],
+                                    full_dims,
+                                    z,
+                                    px,
+                                    py,
+                                    markup,
+                                );
+                                if events.export_csv {
+                                    csv_out = Some(markup.doc.marking_log_csv());
+                                }
+                            }
+                            if let Some(csv) = csv_out {
+                                export_request = Some((
+                                    format!(
+                                        "markings_{}_{}.csv",
+                                        sanitize_export_name(&v.record.name),
+                                        crate::library::utc_now_stamp()
+                                    ),
+                                    csv,
+                                ));
+                            }
+                            v.persist_markups();
                         }
                         (_, Err(e)) => {
                             canvas_message(
@@ -1990,6 +2227,10 @@ impl OpenMicroApp {
         });
             });
 
+        if let Some((name, csv)) = export_request {
+            self.export_still_markings_csv(&name, &csv);
+        }
+
         action
     }
 
@@ -2001,6 +2242,7 @@ impl OpenMicroApp {
         let p = self.palette();
         let ctx = ui.ctx().clone();
         let mut back = false;
+        let mut export_request: Option<(String, String)> = None;
         if v.poll() {
             ctx.request_repaint();
         }
@@ -2050,6 +2292,13 @@ impl OpenMicroApp {
                         if !stamp.is_empty() {
                             theme::chip(ui, &short_date(&stamp), p.text_dim, p.raised);
                         }
+                        if let Some(err) = &v.markup.last_save_error {
+                            theme::chip(ui, "Markings not saved", p.warning, alpha(p.warning, 24))
+                                .on_hover_text(err.clone());
+                        }
+                        if let Some(status) = v.markup.status_chip() {
+                            theme::chip(ui, &status, p.text_dim, p.raised);
+                        }
                     });
                 });
             });
@@ -2088,13 +2337,62 @@ impl OpenMicroApp {
                     }
                     let tex = self.library_ui.image.as_ref().map(|(_, _, t)| t);
                     let (rect, _) = ui.allocate_exact_size(canvas_size, Sense::hover());
-                    let mut zoom = CanvasZoom {
-                        zoom: &mut v.zoom,
-                        pan_x: &mut v.pan_x,
-                        pan_y: &mut v.pan_y,
-                        fit: &mut v.fit,
-                    };
-                    view_canvas(ui, &p, rect, tex, pw, ph, &mut zoom, "image_viewer");
+                    let full_dims = v.full_dims();
+                    {
+                        let markup = &mut v.markup;
+                        let mut zoom = CanvasZoom {
+                            zoom: &mut v.zoom,
+                            pan_x: &mut v.pan_x,
+                            pan_y: &mut v.pan_y,
+                            fit: &mut v.fit,
+                        };
+                        view_canvas(
+                            ui,
+                            &p,
+                            rect,
+                            tex,
+                            pw,
+                            ph,
+                            &mut zoom,
+                            "image_viewer",
+                            Some(CanvasMarkup { markup, full_dims }),
+                        );
+                    }
+                    let (z, px, py) = (v.zoom, v.pan_x, v.pan_y);
+                    let mut csv_out: Option<String> = None;
+                    {
+                        let markup = &mut v.markup;
+                        let events = still_marking_ui::ui_still_overlay(
+                            ui,
+                            &p,
+                            rect,
+                            [pw, ph],
+                            full_dims,
+                            z,
+                            px,
+                            py,
+                            markup,
+                        );
+                        if events.export_csv {
+                            csv_out = Some(markup.doc.marking_log_csv());
+                        }
+                    }
+                    if let Some(csv) = csv_out {
+                        let stem = v
+                            .path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("image");
+                        export_request = Some((
+                            format!(
+                                "markings_{}_{}.csv",
+                                sanitize_export_name(stem),
+                                crate::library::utc_now_stamp()
+                            ),
+                            csv,
+                        ));
+                    }
+                    v.persist_markup();
                     caption = format!(
                         "{}×{} px · {} · {}",
                         v.meta.width.unwrap_or(pw),
@@ -2149,6 +2447,9 @@ impl OpenMicroApp {
                 )
                 .on_hover_text(caption);
             });
+        if let Some((name, csv)) = export_request {
+            self.export_still_markings_csv(&name, &csv);
+        }
         back_after
     }
 

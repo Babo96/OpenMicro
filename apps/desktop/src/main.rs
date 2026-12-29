@@ -16,6 +16,8 @@
 //! - [`focus_stack`]: focus stacking (EDF) workflow state — frames, background job, PNG export
 //! - [`focus_stack_ui`]: Focus stacking window (capture/import, options, result + depth preview, Save As)
 //! - [`library`]: board manifests, library index, thumbnails and viewer state
+//! - [`still_marking`]: annotation state, transforms and sidecar persistence for still viewers
+//! - [`still_marking_ui`]: still viewer canvas input, annotating overlay, toolbar and panels
 //! - [`library_ui`]: library panel, gallery, board / image viewers and pairing dialog
 //! - [`settings`]: persisted settings (library folder) under the OS config dir
 //! - [`settings_ui`]: Settings window (library folder, Browse…, Apply)
@@ -46,6 +48,8 @@ mod recording;
 mod session;
 mod settings;
 mod settings_ui;
+mod still_marking;
+mod still_marking_ui;
 mod theme;
 mod top_bar;
 mod widgets;

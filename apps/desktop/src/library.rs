@@ -1359,6 +1359,8 @@ pub struct BoardViewerState {
     pub pan_x: f32,
     pub pan_y: f32,
     pub fit: bool,
+    /// Per-view annotation markup (Front / Back / Aligned), persisted in a sidecar.
+    pub markups: crate::still_marking::BoardMarkups,
 
     front_path: Option<PathBuf>,
     back_path: Option<PathBuf>,
@@ -1375,6 +1377,7 @@ impl BoardViewerState {
     }
 
     pub fn with_serial(serial: u64, root: &Path, record: BoardRecord) -> Self {
+        let markups = crate::still_marking::load_board_markups(root, &record.id);
         let mut st = Self {
             serial,
             root: root.to_path_buf(),
@@ -1394,6 +1397,7 @@ impl BoardViewerState {
             pan_x: 0.0,
             pan_y: 0.0,
             fit: true,
+            markups,
             front_path: None,
             back_path: None,
             overlay: None,
@@ -1421,14 +1425,54 @@ impl BoardViewerState {
             .and_then(|a| a.transform().ok())
     }
 
-    /// Switch the shown side and reset the view to fit.
+    /// Switch the shown side and reset the view to fit. Commits any open
+    /// inline label on the outgoing view and saves the sidecar when needed.
     pub fn set_view(&mut self, view: BoardSideView) {
         if self.view != view {
+            let old = self.markups.active_mut(self.view);
+            old.commit_text_entry();
+            old.pending = crate::marking::CanvasPending::None;
             self.view = view;
             self.fit = true;
             self.pan_x = 0.0;
             self.pan_y = 0.0;
+            self.persist_markups();
         }
+    }
+
+    /// Markup state of the currently shown side.
+    pub fn active_markup(&self) -> &crate::still_marking::StillMarkup {
+        self.markups.active(self.view)
+    }
+
+    /// Mutable markup state of the currently shown side.
+    pub fn active_markup_mut(&mut self) -> &mut crate::still_marking::StillMarkup {
+        self.markups.active_mut(self.view)
+    }
+
+    /// Save the board markup sidecar if any view is dirty.
+    pub fn persist_markups(&mut self) {
+        if !self.markups.any_dirty() {
+            return;
+        }
+        let res = crate::still_marking::save_board_markups(&self.root, &self.record.id, &self.markups);
+        if let Err(e) = &res {
+            tracing::warn!(board = %self.record.id, "board markup sidecar save failed: {e}");
+        }
+        self.markups.finish_save(&res);
+    }
+
+    /// Full-resolution pixel dimensions referenced by annotations of `view`
+    /// (Aligned uses the front frame; falls back to the loaded preview dims).
+    pub fn full_dims_for_view(&self, view: BoardSideView) -> Option<[u32; 2]> {
+        let (side, preview) = match view {
+            BoardSideView::Front => (BoardSide::Front, self.front.as_ref()),
+            BoardSideView::Back => (BoardSide::Back, self.back.as_ref()),
+            BoardSideView::Aligned => (BoardSide::Front, self.front.as_ref()),
+        };
+        let pv = preview?;
+        let (w, h) = self.full_dims(side, pv);
+        Some([w, h])
     }
 
     pub fn reset_view(&mut self) {
@@ -1764,6 +1808,11 @@ pub struct ImageViewerState {
     pub pan_x: f32,
     pub pan_y: f32,
     pub fit: bool,
+    /// Full-resolution image dimensions (fallback to preview dims until known).
+    pub full_width: u32,
+    pub full_height: u32,
+    /// Annotation markup for this image (persisted in `<file>.annot.json`).
+    pub markup: crate::still_marking::StillMarkup,
     loader: ImageLoader,
     req: Option<u64>,
 }
@@ -1774,10 +1823,14 @@ impl ImageViewerState {
     }
 
     pub fn with_serial(serial: u64, path: &Path) -> Self {
+        let meta = image_meta(path);
+        let full_width = meta.width.unwrap_or(0);
+        let full_height = meta.height.unwrap_or(0);
+        let markup = crate::still_marking::load_image_markup(path);
         let mut st = Self {
             serial,
             path: path.to_path_buf(),
-            meta: image_meta(path),
+            meta,
             preview: None,
             error: None,
             loading: false,
@@ -1786,12 +1839,59 @@ impl ImageViewerState {
             pan_x: 0.0,
             pan_y: 0.0,
             fit: true,
+            full_width,
+            full_height,
+            markup,
             loader: ImageLoader::new(),
             req: None,
         };
         st.req = st.loader.submit(path, IMAGE_VIEW_MAX_DIM);
         st.loading = st.req.is_some();
         st
+    }
+
+    /// Full-resolution pixel dimensions used by annotation coordinates.
+    pub fn full_dims(&self) -> [u32; 2] {
+        if self.full_width > 0 && self.full_height > 0 {
+            return [self.full_width, self.full_height];
+        }
+        if let Some(p) = &self.preview {
+            return [p.width.max(1), p.height.max(1)];
+        }
+        [1, 1]
+    }
+
+    fn ensure_full_dims(&mut self) {
+        if self.full_width > 0 && self.full_height > 0 {
+            return;
+        }
+        if let (Some(w), Some(h)) = (self.meta.width, self.meta.height) {
+            if w > 0 && h > 0 {
+                self.full_width = w;
+                self.full_height = h;
+                return;
+            }
+        }
+        if let Some(p) = &self.preview {
+            self.full_width = p.width.max(1);
+            self.full_height = p.height.max(1);
+        }
+    }
+
+    /// Save the image annotation sidecar if the markup is dirty.
+    pub fn persist_markup(&mut self) {
+        if !self.markup.dirty {
+            return;
+        }
+        let res = crate::still_marking::save_image_markup(&self.path, &self.markup);
+        self.markup.dirty = false;
+        self.markup.last_save_error = match &res {
+            Ok(()) => None,
+            Err(e) => {
+                tracing::warn!(path = %self.path.display(), "image markup sidecar save failed: {e}");
+                Some(e.clone())
+            }
+        };
     }
 
     pub fn reset_view(&mut self) {
@@ -1816,6 +1916,7 @@ impl ImageViewerState {
             }
         }
         self.meta = image_meta(&self.path);
+        self.ensure_full_dims();
         // Drop any stale worker result (request id is cleared).
         self.poll();
     }
@@ -1840,6 +1941,7 @@ impl ImageViewerState {
                     self.error = Some(e);
                 }
             }
+            self.ensure_full_dims();
             changed = true;
         }
         changed
@@ -1995,6 +2097,43 @@ impl LibraryState {
 
     pub fn is_gallery(&self) -> bool {
         matches!(self.viewer, LibraryViewer::Gallery)
+    }
+
+    /// True when a Board or Image viewer is open (markup shortcuts active).
+    pub fn has_still_viewer(&self) -> bool {
+        matches!(
+            self.viewer,
+            LibraryViewer::Board(_) | LibraryViewer::Image(_)
+        )
+    }
+
+    /// Markup state of the open still viewer, if any.
+    pub fn still_markup(&self) -> Option<&crate::still_marking::StillMarkup> {
+        match &self.viewer {
+            LibraryViewer::Board(v) => Some(v.active_markup()),
+            LibraryViewer::Image(v) => Some(&v.markup),
+            LibraryViewer::Gallery => None,
+        }
+    }
+
+    /// Mutate the open viewer's markup and persist the sidecar immediately.
+    pub fn mutate_still_markup<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::still_marking::StillMarkup) -> R,
+    ) -> Option<R> {
+        match &mut self.viewer {
+            LibraryViewer::Board(v) => {
+                let r = f(v.active_markup_mut());
+                v.persist_markups();
+                Some(r)
+            }
+            LibraryViewer::Image(v) => {
+                let r = f(&mut v.markup);
+                v.persist_markup();
+                Some(r)
+            }
+            LibraryViewer::Gallery => None,
+        }
     }
 
     pub fn open_board(&mut self, board_id: &str) -> bool {

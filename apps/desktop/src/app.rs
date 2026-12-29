@@ -502,7 +502,21 @@ impl OpenMicroApp {
         // shortcuts are suppressed. Esc closes the pairing dialog or returns to
         // the gallery, F7 still starts a Board Scan and Tab toggles focus mode.
         if self.library_active() {
-            let keys = [Key::Escape, Key::F7, Key::Tab, Key::F];
+            let still = self.library.has_still_viewer();
+            let mut keys = vec![Key::Escape, Key::F7, Key::Tab, Key::F];
+            if still {
+                keys.extend([
+                    Key::V,
+                    Key::N,
+                    Key::T,
+                    Key::B,
+                    Key::A,
+                    Key::P,
+                    Key::G,
+                    Key::Delete,
+                    Key::Backspace,
+                ]);
+            }
             let pressed: Vec<Key> = ctx.input_mut(|i| {
                 keys.iter()
                     .copied()
@@ -514,6 +528,13 @@ impl OpenMicroApp {
                     Key::Escape => {
                         if self.focus_mode {
                             self.focus_mode = false;
+                        } else if still
+                            && self
+                                .library
+                                .mutate_still_markup(|m| m.escape())
+                                .unwrap_or(false)
+                        {
+                            // Cancelled the active tool/gesture or deselected.
                         } else {
                             self.library.escape();
                         }
@@ -523,7 +544,47 @@ impl OpenMicroApp {
                     Key::F => {
                         self.library.fit_view();
                     }
+                    Key::V => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Select));
+                    }
+                    Key::N => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Callout));
+                    }
+                    Key::T => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Text));
+                    }
+                    Key::B => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Highlight));
+                    }
+                    Key::A => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Arrow));
+                    }
+                    Key::P => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Pin));
+                    }
+                    Key::G => {
+                        let _ = self.library.mutate_still_markup(|m| m.set_tool(Tool::Trace));
+                    }
+                    Key::Delete | Key::Backspace => {
+                        let _ = self.library.mutate_still_markup(|m| m.delete_selected());
+                    }
                     _ => {}
+                }
+            }
+            if still {
+                let (undo, redo) = ctx.input_mut(|i| {
+                    let redo = i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
+                        | i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::Z)
+                        | i.consume_key(Modifiers::COMMAND, Key::Y)
+                        | i.consume_key(Modifiers::CTRL, Key::Y);
+                    let undo = i.consume_key(Modifiers::COMMAND, Key::Z)
+                        | i.consume_key(Modifiers::CTRL, Key::Z);
+                    (undo, redo)
+                });
+                if redo {
+                    let _ = self.library.mutate_still_markup(|m| m.redo());
+                } else if undo {
+                    let _ = self.library.mutate_still_markup(|m| m.undo());
                 }
             }
             return;
