@@ -16,8 +16,10 @@ use om_annotate::AnnotationKind;
 
 use crate::icons::{self, Icon};
 use crate::marking::{
-    annotation_bounds, ink_color, CanvasPending, Tool, ACCENT,
+    annotation_bounds, ink_color, segment_readout, snap_trace_point, trace_ink_hex, CanvasPending,
+    Tool, TraceSnap, ACCENT, TRACE_PALETTE, TRACE_PALETTE_NAMES,
 };
+use crate::marking_canvas::paint_readout_chip;
 use crate::still_marking::{StillMarkup, StillTransform};
 use crate::theme::{alpha, Palette};
 use crate::widgets;
@@ -81,29 +83,65 @@ pub fn toolbar_geom(canvas: Rect) -> Rect {
     )
 }
 
-/// Layers popover rectangle, anchored above the toolbar.
-pub fn layers_panel_geom(canvas: Rect) -> Rect {
+/// Trace HUD rectangle (34 px tall) 8 px above the toolbar.
+pub fn trace_hud_geom(canvas: Rect) -> Rect {
     let bar = toolbar_geom(canvas);
-    let w = 340.0_f32.min((canvas.width() - 24.0).max(180.0));
-    let h = 250.0_f32.min((bar.top() - canvas.top() - 16.0).max(120.0));
-    let y = (bar.top() - 8.0 - h).max(canvas.top() + 8.0);
-    Rect::from_min_size(pos2(canvas.center().x - w * 0.5, y), vec2(w, h))
-}
-
-/// Selected-annotation editor card, top-left of the canvas.
-pub fn editor_geom(canvas: Rect) -> Rect {
-    Rect::from_min_size(
-        pos2(canvas.left() + 12.0, canvas.top() + 12.0),
-        vec2(300.0_f32.min((canvas.width() - 24.0).max(160.0)), 118.0),
+    let w = 215.0_f32.min((canvas.width() - 16.0).max(160.0));
+    let h = 34.0;
+    Rect::from_center_size(
+        pos2(canvas.center().x, bar.top() - 8.0 - h * 0.5),
+        vec2(w, h),
     )
 }
 
-/// Blocking rects for floating UI inside the canvas (toolbar, layers panel,
-/// selected-mark editor). Zoom cluster is added by `view_canvas`.
+/// Trace swatch popover rectangle (above the Trace HUD).
+pub fn trace_swatch_popover_geom(canvas: Rect) -> Rect {
+    let hud = trace_hud_geom(canvas);
+    let w = 180.0_f32.min((canvas.width() - 16.0).max(160.0));
+    let h = 38.0;
+    Rect::from_center_size(
+        pos2(canvas.center().x, hud.top() - 6.0 - h * 0.5),
+        vec2(w, h),
+    )
+}
+
+/// Layers popover rectangle, anchored above the toolbar (or above the Trace
+/// HUD when Trace is armed so they never overlap).
+pub fn layers_panel_geom(canvas: Rect, trace_armed: bool) -> Rect {
+    let base_top = if trace_armed {
+        trace_hud_geom(canvas).top()
+    } else {
+        toolbar_geom(canvas).top()
+    };
+    let w = 340.0_f32.min((canvas.width() - 24.0).max(180.0));
+    let h = 250.0_f32.min((base_top - canvas.top() - 16.0).max(120.0));
+    let y = (base_top - 8.0 - h).max(canvas.top() + 8.0);
+    Rect::from_min_size(pos2(canvas.center().x - w * 0.5, y), vec2(w, h))
+}
+
+/// Selected-annotation editor card, top-left of the canvas (sized to fit the
+/// label/badge fields or the Trace ink swatch row).
+pub fn editor_geom(canvas: Rect) -> Rect {
+    Rect::from_min_size(
+        pos2(canvas.left() + 12.0, canvas.top() + 12.0),
+        vec2(300.0_f32.min((canvas.width() - 24.0).max(160.0)), 144.0),
+    )
+}
+
+/// Blocking rects for floating UI inside the canvas (toolbar, Trace HUD +
+/// swatch popover, layers panel, selected-mark editor). Zoom cluster is added
+/// by `view_canvas`.
 pub fn overlay_blocks(canvas: Rect, markup: &StillMarkup) -> Vec<Rect> {
     let mut blocks = vec![toolbar_geom(canvas).expand(3.0)];
+    let trace_armed = markup.tool == Tool::Trace;
+    if trace_armed {
+        blocks.push(trace_hud_geom(canvas).expand(3.0));
+        if markup.trace.swatch_open {
+            blocks.push(trace_swatch_popover_geom(canvas).expand(3.0));
+        }
+    }
     if markup.layers_open {
-        blocks.push(layers_panel_geom(canvas).expand(3.0));
+        blocks.push(layers_panel_geom(canvas, trace_armed).expand(3.0));
     }
     if markup.selected.is_some() && markup.tool == Tool::Select {
         blocks.push(editor_geom(canvas).expand(3.0));
@@ -140,6 +178,16 @@ pub fn canvas_input(
     let inside = pointer.map(|p| tr.img_rect().contains(p)).unwrap_or(false);
     let draw_tool = markup.tool.uses_drag();
 
+    // Continue hover (Idle Trace tool): nearest visible/unlocked endpoint.
+    if markup.tool == Tool::Trace {
+        let p_img = pointer
+            .filter(|p| tr.img_rect().contains(*p))
+            .map(|p| tr.screen_to_full(p));
+        markup.update_trace_hover(p_img, tr.screen_len_to_full(8.0).max(0.01));
+    } else {
+        markup.trace_hover = None;
+    }
+
     if draw_tool {
         if response.drag_started_by(PointerButton::Primary) && !over_ui {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -163,8 +211,19 @@ pub fn canvas_input(
         }
     }
 
-    if response.double_clicked() && !over_ui {
-        if markup.tool == Tool::Select {
+    if response.double_clicked() {
+        if markup.tool == Tool::Trace {
+            // Finishes the open path (never fit-views, never adds a duplicate
+            // vertex); with no open path the double-click is ignored.
+            if !over_ui {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if tr.img_rect().contains(pos) {
+                        markup.finish_trace_path();
+                    }
+                }
+            }
+            out.double_click_consumed = true;
+        } else if !over_ui && markup.tool == Tool::Select {
             if let Some(pos) = response.interact_pointer_pos() {
                 if tr.img_rect().contains(pos) {
                     let p = tr.screen_to_full_clamped(pos);
@@ -200,7 +259,13 @@ pub fn canvas_input(
                     Tool::Pin => {
                         markup.add_pin_at(p);
                     }
-                    Tool::Highlight | Tool::Arrow | Tool::Trace | Tool::QuickCaliper => {}
+                    Tool::Trace => {
+                        let (shift, alt) =
+                            response.ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
+                        let min = tr.screen_len_to_full(4.0).max(0.001);
+                        let _ = markup.trace_click_path(p, min, tr.full_dims, shift, alt);
+                    }
+                    Tool::Highlight | Tool::Arrow | Tool::QuickCaliper => {}
                 }
             }
         }
@@ -412,7 +477,10 @@ pub fn paint_annotations(painter: &Painter, tr: &StillTransform, markup: &StillM
                 if points.len() >= 2 {
                     let pts: Vec<Pos2> = points.iter().map(|p| tr.full_to_screen(*p)).collect();
                     painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.2, keyline())));
-                    painter.add(egui::Shape::line(pts, Stroke::new(2.0, ink)));
+                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, ink)));
+                    for p in &pts {
+                        painter.circle_filled(*p, 1.6, ink);
+                    }
                 } else if let Some(p) = points.first() {
                     painter.circle_filled(tr.full_to_screen(*p), 2.5, ink);
                 }
@@ -421,12 +489,14 @@ pub fn paint_annotations(painter: &Painter, tr: &StillTransform, markup: &StillM
     }
 }
 
-/// Paint the in-progress drag gesture (rubber band rect / arrow / trace).
+/// Paint the in-progress drag gesture / open Trace path + rubber-band preview
+/// and the Continue endpoint halo.
 pub fn paint_pending(
     painter: &Painter,
     tr: &StillTransform,
     markup: &StillMarkup,
     pointer_screen: Option<Pos2>,
+    shift: bool,
 ) {
     let active_ink = markup
         .doc
@@ -435,7 +505,16 @@ pub fn paint_pending(
         .map(|l| Color32::from_rgb(l.color[0], l.color[1], l.color[2]))
         .unwrap_or(Color32::from_rgb(0xF4, 0xF1, 0xEA));
     match &markup.pending {
-        CanvasPending::None => {}
+        CanvasPending::None => {
+            if markup.tool == Tool::Trace {
+                if let Some(hit) = &markup.trace_hover {
+                    let c = tr.full_to_screen(hit.endpoint);
+                    let ink = Color32::from_rgb(hit.color[0], hit.color[1], hit.color[2]);
+                    painter.circle_filled(c, 9.0, alpha(ink, 42));
+                    painter.circle_stroke(c, 9.0, Stroke::new(2.0, alpha(ink, 235)));
+                }
+            }
+        }
         CanvasPending::DragRect { start, current } => {
             let r = tr.full_rect_to_screen([
                 start[0].min(current[0]),
@@ -460,32 +539,91 @@ pub fn paint_pending(
                 painter.circle_filled(pt, 3.2, cyan());
             }
         }
-        CanvasPending::DragTrace { points } => {
-            let mut pts: Vec<Pos2> = points.iter().map(|p| tr.full_to_screen(*p)).collect();
-            if let Some(pos) = pointer_screen {
-                pts.push(pos);
+        CanvasPending::PathOpen {
+            points,
+            color,
+            continue_id: _,
+        } => {
+            let ink = Color32::from_rgb(color[0], color[1], color[2]);
+            let snap = markup.trace.snap;
+            let dims = tr.full_dims;
+            if points.len() >= 2 {
+                let pts: Vec<Pos2> =
+                    points.iter().map(|p| tr.full_to_screen(*p)).collect();
+                painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.2, keyline())));
+                painter.add(egui::Shape::line(pts, Stroke::new(2.0, ink)));
             }
-            if pts.len() >= 2 {
-                painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, keyline())));
-                painter.add(egui::Shape::line(pts, Stroke::new(1.8, cyan())));
+            for p in points {
+                let sp = tr.full_to_screen(*p);
+                painter.circle_filled(sp, 2.6, keyline());
+                painter.circle_filled(sp, 1.7, ink);
+            }
+            if let (Some(ptr), Some(last)) = (pointer_screen, points.last().copied()) {
+                let pointer_img = tr.screen_to_full_clamped(ptr);
+                let preview = snap_trace_point(last, pointer_img, snap, shift, dims);
+                let free = shift || snap == TraceSnap::Free;
+                if distance_px_full(last, preview) > 1e-4 {
+                    let a = tr.full_to_screen(last);
+                    let b = tr.full_to_screen(preview);
+                    painter.line_segment([a, b], Stroke::new(4.2, alpha(keyline(), 98)));
+                    painter.line_segment([a, b], Stroke::new(2.0, alpha(ink, 166)));
+                }
+                let end = tr.full_to_screen(preview);
+                painter.circle_filled(end, 3.0, alpha(ink, 180));
+                let ring = if free {
+                    alpha(Color32::from_rgb(0xA3, 0xA9, 0xB0), 190)
+                } else {
+                    ACCENT
+                };
+                painter.circle_stroke(end, 6.0, Stroke::new(1.8, ring));
+                let mode_eff = if shift { TraceSnap::Free } else { snap };
+                let min_len = tr.screen_len_to_full(4.0);
+                if let Some(text) = segment_readout(
+                    last,
+                    preview,
+                    mode_eff,
+                    None,
+                    om_measure::LengthUnit::Millimeters,
+                    min_len,
+                ) {
+                    paint_readout_chip(painter, ptr, &text, ink);
+                }
             }
         }
         _ => {}
     }
 }
 
-/// Hint chip above the toolbar whenever a drawing tool is armed.
+/// Euclidean length in full image pixels.
+fn distance_px_full(a: [f32; 2], b: [f32; 2]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+}
+
+/// Hint chip above the toolbar (or above the Trace HUD when Trace is armed).
 pub fn paint_hint(painter: &Painter, canvas: Rect, markup: &StillMarkup) {
     if markup.tool == Tool::Select {
         return;
     }
+    if markup.tool == Tool::Trace && markup.trace.swatch_open {
+        return;
+    }
     let bar = toolbar_geom(canvas);
-    let text = markup.tool.hint().to_string();
+    let trace_armed = markup.tool == Tool::Trace;
+    let open_trace = matches!(markup.pending, CanvasPending::PathOpen { .. });
+    let text = if trace_armed && !open_trace && markup.trace_hover.is_some() {
+        "Click to continue · Alt starts new".to_string()
+    } else {
+        markup.tool.hint().to_string()
+    };
     let color = Color32::from_rgb(0xFF, 0xD4, 0x47);
     let max_w = (canvas.width() - 56.0).clamp(160.0, 520.0);
     let galley = painter.layout(text, FontId::new(11.0, FontFamily::Proportional), color, max_w);
     let size = galley.size() + vec2(24.0, 12.0);
-    let above = bar.top() - 8.0;
+    let above = if trace_armed {
+        trace_hud_geom(canvas).top() - 8.0
+    } else {
+        bar.top() - 8.0
+    };
     let chip = Rect::from_center_size(pos2(canvas.center().x, above - size.y * 0.5), size);
     painter.rect_filled(chip, CornerRadius::same(10), alpha(CHIP_BG, 238));
     painter.rect_stroke(
@@ -645,6 +783,124 @@ pub fn ui_toolbar(
 }
 
 // ---------------------------------------------------------------------------
+// Trace HUD + swatch popover
+// ---------------------------------------------------------------------------
+
+/// Trace HUD above the toolbar: color swatch button + `45° | 90° | Free`
+/// segmented control, plus the swatch popover when open.
+pub fn ui_trace_hud(ui: &mut Ui, canvas: Rect, markup: &mut StillMarkup) {
+    if markup.tool != Tool::Trace {
+        return;
+    }
+    let dp = Palette::dark();
+    let hud = trace_hud_geom(canvas);
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(hud)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            Frame::new()
+                .fill(alpha(CHIP_BG, 242))
+                .stroke(Stroke::new(1.0, alpha(ACCENT, 110)))
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                    let cur = markup.trace_hud_color();
+                    let c = Color32::from_rgb(cur[0], cur[1], cur[2]);
+                    let (rect, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    let hovered = resp.hovered();
+                    let sw = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+                    ui.painter().rect_filled(sw, CornerRadius::same(4), c);
+                    ui.painter().rect_stroke(
+                        sw,
+                        CornerRadius::same(4),
+                        Stroke::new(
+                            1.0,
+                            if hovered {
+                                ACCENT
+                            } else {
+                                alpha(Color32::from_white_alpha(255), 90)
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    if resp.on_hover_text("Path color — click to choose").clicked() {
+                        markup.trace.swatch_open = !markup.trace.swatch_open;
+                    }
+                    let (dr, _) = ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(dr, 0.0, alpha(Color32::from_white_alpha(255), 36));
+                    let mut snap = markup.trace.snap;
+                    if widgets::segmented(ui, &dp, &mut snap, &TraceSnap::ALL) {
+                        markup.trace.snap = snap;
+                    }
+                });
+        },
+    );
+
+    // Swatch popover above the HUD.
+    if markup.trace.swatch_open {
+        let pop = trace_swatch_popover_geom(canvas);
+        let cur = markup.trace_hud_color();
+        let mut picked: Option<[u8; 3]> = None;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(pop)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                Frame::new()
+                    .fill(alpha(CHIP_BG, 246))
+                    .stroke(Stroke::new(1.0, alpha(ACCENT, 120)))
+                    .corner_radius(9)
+                    .inner_margin(Margin::symmetric(8, 7))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                        for (i, rgb) in TRACE_PALETTE.iter().enumerate() {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            ui.painter().rect_filled(rect, CornerRadius::same(5), col);
+                            ui.painter().rect_stroke(
+                                rect,
+                                CornerRadius::same(5),
+                                Stroke::new(1.0, alpha(Color32::from_white_alpha(255), 70)),
+                                StrokeKind::Inside,
+                            );
+                            if *rgb == cur {
+                                ui.painter().rect_stroke(
+                                    rect.expand(2.0),
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.8, ACCENT),
+                                    StrokeKind::Outside,
+                                );
+                                icons::paint(
+                                    ui.painter(),
+                                    Rect::from_center_size(rect.center(), Vec2::splat(11.0)),
+                                    Icon::Check,
+                                    CHIP_BG,
+                                    2.0,
+                                );
+                            }
+                            let tip = format!(
+                                "{} · {}",
+                                TRACE_PALETTE_NAMES[i],
+                                trace_ink_hex(*rgb)
+                            );
+                            if resp.on_hover_text(tip).clicked() {
+                                picked = Some(*rgb);
+                            }
+                        }
+                    });
+            },
+        );
+        if let Some(rgb) = picked {
+            markup.pick_trace_color(rgb);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Layers panel
 // ---------------------------------------------------------------------------
 
@@ -654,7 +910,7 @@ pub fn ui_layers_panel(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut Stil
     if !markup.layers_open {
         return;
     }
-    let rect = layers_panel_geom(canvas);
+    let rect = layers_panel_geom(canvas, markup.tool == Tool::Trace);
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(rect)
@@ -878,8 +1134,10 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
     let mut badge = markup.edit_badge.clone();
     let mut apply = false;
     let mut delete = false;
+    let mut picked_color: Option<[u8; 3]> = None;
     let is_callout = matches!(ann.kind, AnnotationKind::Callout { .. });
     let supports_text = ann.kind.supports_text();
+    let is_trace = matches!(ann.kind, AnnotationKind::Trace { .. });
 
     ui.scope_builder(
         UiBuilder::new()
@@ -910,6 +1168,41 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
                         });
                     });
                     ui.add_space(2.0);
+                    if is_trace {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                            ui.label(RichText::new("Ink").size(10.0).color(p.text_dim));
+                            for (i, rgb) in TRACE_PALETTE.iter().enumerate() {
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                                let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                ui.painter().rect_filled(rect, CornerRadius::same(4), col);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(4),
+                                    Stroke::new(1.0, alpha(Color32::from_white_alpha(255), 60)),
+                                    StrokeKind::Inside,
+                                );
+                                if ann.color == *rgb {
+                                    ui.painter().rect_stroke(
+                                        rect.expand(2.0),
+                                        CornerRadius::same(5),
+                                        Stroke::new(1.6, ACCENT),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                let tip = format!(
+                                    "{} · {}",
+                                    TRACE_PALETTE_NAMES[i],
+                                    trace_ink_hex(*rgb)
+                                );
+                                if resp.on_hover_text(tip).clicked() {
+                                    picked_color = Some(*rgb);
+                                }
+                            }
+                        });
+                        ui.add_space(2.0);
+                    }
                     if supports_text {
                         let resp = ui.add(
                             TextEdit::singleline(&mut text)
@@ -923,34 +1216,39 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
                             apply = true;
                         }
                     }
-                    ui.horizontal(|ui| {
-                        if is_callout {
-                            ui.label(RichText::new("Badge").size(10.0).color(p.text_dim));
-                            let brep = ui.add(
-                                TextEdit::singleline(&mut badge)
-                                    .id(egui::Id::unique(("om_still_edit_badge", id)))
-                                    .desired_width(48.0)
-                                    .font(FontId::new(11.0, FontFamily::Proportional))
-                                    .text_color(CANVAS_TEXT),
-                            );
-                            if brep.lost_focus() {
-                                apply = true;
+                    if !is_trace {
+                        ui.horizontal(|ui| {
+                            if is_callout {
+                                ui.label(RichText::new("Badge").size(10.0).color(p.text_dim));
+                                let brep = ui.add(
+                                    TextEdit::singleline(&mut badge)
+                                        .id(egui::Id::unique(("om_still_edit_badge", id)))
+                                        .desired_width(48.0)
+                                        .font(FontId::new(11.0, FontFamily::Proportional))
+                                        .text_color(CANVAS_TEXT),
+                                );
+                                if brep.lost_focus() {
+                                    apply = true;
+                                }
                             }
-                        }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if small_text_button(ui, p, "Apply", "Apply label/badge edits (Enter)")
-                                .clicked()
-                            {
-                                apply = true;
-                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if small_text_button(ui, p, "Apply", "Apply label/badge edits (Enter)")
+                                    .clicked()
+                                {
+                                    apply = true;
+                                }
+                            });
                         });
-                    });
+                    }
                 });
         },
     );
 
     markup.edit_text = text;
     markup.edit_badge = badge;
+    if let Some(rgb) = picked_color {
+        markup.recolor_selected(rgb);
+    }
     if delete {
         markup.delete_selected();
     } else if apply {
@@ -1088,6 +1386,7 @@ pub fn ui_still_overlay(
     let painter = ui.painter_at(canvas);
     paint_hint(&painter, canvas, markup);
     let events = ui_toolbar(ui, p, canvas, markup);
+    ui_trace_hud(ui, canvas, markup);
     ui_layers_panel(ui, p, canvas, markup);
     ui_selection_editor(ui, p, canvas, markup);
     ui_text_entry(&ctx, &tr, canvas, markup);

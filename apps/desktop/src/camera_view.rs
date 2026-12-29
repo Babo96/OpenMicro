@@ -12,7 +12,11 @@ use om_measure::Calibration;
 use crate::app::{OpenMicroApp, Workspace, MAX_ZOOM, MIN_ZOOM};
 use crate::focus_helper::paint_focus_bars;
 use crate::icons::{self, Icon};
-use crate::marking::{format_microns_per_px, CaliperKind, CanvasPending, Tool, ViewTransform};
+use crate::marking::{
+    format_microns_per_px, CaliperKind, CanvasPending, Tool, TraceSnap, ViewTransform,
+    TRACE_PALETTE, TRACE_PALETTE_NAMES,
+};
+use crate::marking::trace_ink_hex;
 use crate::session::SessionStatus;
 use crate::theme::{alpha, overlay, Palette};
 use crate::widgets;
@@ -200,14 +204,27 @@ impl OpenMicroApp {
             pos2(rect.right() - 12.0 - 146.0, rect.top() + 12.0),
             vec2(146.0, 30.0),
         );
-        let (bar_rect, hud_rect) =
-            overlay_toolbar_geom(rect, show_toolbar && self.mark.tool == Tool::QuickCaliper);
+        let hud_w = if show_toolbar && self.mark.tool == Tool::QuickCaliper {
+            Some(296.0)
+        } else if show_toolbar && self.mark.tool == Tool::Trace {
+            Some(215.0)
+        } else {
+            None
+        };
+        let (bar_rect, hud_rect) = overlay_toolbar_geom(rect, hud_w);
+        let trace_popover_rect = hud_rect.and_then(|h| {
+            (show_toolbar && self.mark.tool == Tool::Trace && self.mark.trace.swatch_open)
+                .then(|| trace_swatch_popover_geom(h))
+        });
         self.mark.overlay_blocks.clear();
         self.mark.overlay_blocks.push(zoom_rect.expand(3.0));
         if show_toolbar {
             self.mark.overlay_blocks.push(bar_rect.expand(3.0));
             if let Some(h) = hud_rect {
                 self.mark.overlay_blocks.push(h.expand(3.0));
+            }
+            if let Some(p) = trace_popover_rect {
+                self.mark.overlay_blocks.push(p.expand(3.0));
             }
         }
 
@@ -282,7 +299,8 @@ impl OpenMicroApp {
         if img_rect.is_some() {
             self.paint_annotations(&painter, tr);
             self.paint_measurements(&painter, tr);
-            self.paint_pending(&painter, tr, pointer_in);
+            let shift = ctx.input(|i| i.modifiers.shift);
+            self.paint_pending(&painter, tr, pointer_in, dims_arr, shift);
         }
 
         // ---- Crosshair while an overlay tool / calibration pick is armed ---
@@ -573,7 +591,12 @@ impl OpenMicroApp {
         // Hint chip above the toolbar (or above the caliper HUD) whenever a
         // tool or calibration pick is armed.
         let picking = self.mark.calib_picking;
-        if self.mark.tool != Tool::Select || picking {
+        let swatch_popover = self.mark.tool == Tool::Trace && self.mark.trace.swatch_open;
+        if (self.mark.tool != Tool::Select || picking) && !swatch_popover {
+            let open_trace = matches!(self.mark.pending, CanvasPending::PathOpen { .. });
+            let continue_hover = self.mark.tool == Tool::Trace
+                && !open_trace
+                && self.mark.trace_hover.is_some();
             let text: String = if picking {
                 match self.mark.pending {
                     CanvasPending::CalibrationFirst { .. } => {
@@ -581,6 +604,8 @@ impl OpenMicroApp {
                     }
                     _ => "Calibration: click two points on a known length · Esc cancels".into(),
                 }
+            } else if continue_hover {
+                "Click to continue · Alt starts new".into()
             } else {
                 self.mark.tool.hint().to_string()
             };
@@ -620,6 +645,7 @@ impl OpenMicroApp {
 
         // Quick Caliper HUD: kind segmented control + pin toggle.
         if let Some(h) = hud_rect {
+            if self.mark.tool == Tool::QuickCaliper {
             ui.scope_builder(
                 UiBuilder::new()
                     .max_rect(h)
@@ -679,6 +705,60 @@ impl OpenMicroApp {
                         });
                 },
             );
+            } else if self.mark.tool == Tool::Trace {
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(h)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        Frame::new()
+                            .fill(alpha(CHIP_BG, 242))
+                            .stroke(Stroke::new(1.0, alpha(ACCENT, 110)))
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+                                let cur = self.mark.trace_hud_color();
+                                let c = Color32::from_rgb(cur[0], cur[1], cur[2]);
+                                let (rect, resp) =
+                                    ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                                let hovered = resp.hovered();
+                                let sw = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
+                                ui.painter().rect_filled(sw, CornerRadius::same(4), c);
+                                ui.painter().rect_stroke(
+                                    sw,
+                                    CornerRadius::same(4),
+                                    Stroke::new(
+                                        1.0,
+                                        if hovered {
+                                            ACCENT
+                                        } else {
+                                            alpha(Color32::from_white_alpha(255), 90)
+                                        },
+                                    ),
+                                    StrokeKind::Inside,
+                                );
+                                if resp
+                                    .on_hover_text("Path color — click to choose")
+                                    .clicked()
+                                {
+                                    self.mark.trace.swatch_open = !self.mark.trace.swatch_open;
+                                }
+                                let (dr, _) =
+                                    ui.allocate_exact_size(vec2(1.0, 18.0), Sense::hover());
+                                ui.painter().rect_filled(
+                                    dr,
+                                    0.0,
+                                    alpha(Color32::from_white_alpha(255), 36),
+                                );
+                                let mut snap = self.mark.trace.snap;
+                                if widgets::segmented(ui, dp, &mut snap, &TraceSnap::ALL) {
+                                    self.mark.trace.snap = snap;
+                                }
+                            });
+                    },
+                );
+            }
         }
 
         ui.scope_builder(
@@ -717,11 +797,77 @@ impl OpenMicroApp {
                     });
             },
         );
+
+        // Trace swatch popover above the Trace HUD.
+        if self.mark.tool == Tool::Trace && self.mark.trace.swatch_open {
+            if let Some(h) = hud_rect {
+                let pop = trace_swatch_popover_geom(h);
+                let cur = self.mark.trace_hud_color();
+                let mut picked: Option<[u8; 3]> = None;
+                ui.scope_builder(
+                    UiBuilder::new()
+                        .max_rect(pop)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        Frame::new()
+                            .fill(alpha(CHIP_BG, 246))
+                            .stroke(Stroke::new(1.0, alpha(ACCENT, 120)))
+                            .corner_radius(9)
+                            .inner_margin(Margin::symmetric(8, 7))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                for (i, rgb) in TRACE_PALETTE.iter().enumerate() {
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                                    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                                    ui.painter().rect_filled(rect, CornerRadius::same(5), col);
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(5),
+                                        Stroke::new(
+                                            1.0,
+                                            alpha(Color32::from_white_alpha(255), 70),
+                                        ),
+                                        StrokeKind::Inside,
+                                    );
+                                    if *rgb == cur {
+                                        ui.painter().rect_stroke(
+                                            rect.expand(2.0),
+                                            CornerRadius::same(6),
+                                            Stroke::new(1.8, ACCENT),
+                                            StrokeKind::Outside,
+                                        );
+                                        icons::paint(
+                                            ui.painter(),
+                                            Rect::from_center_size(rect.center(), Vec2::splat(11.0)),
+                                            Icon::Check,
+                                            CHIP_BG,
+                                            2.0,
+                                        );
+                                    }
+                                    let tip = format!(
+                                        "{} · {}",
+                                        TRACE_PALETTE_NAMES[i],
+                                        trace_ink_hex(*rgb)
+                                    );
+                                    if resp.on_hover_text(tip).clicked() {
+                                        picked = Some(*rgb);
+                                    }
+                                }
+                            });
+                    },
+                );
+                if let Some(rgb) = picked {
+                    self.mark.pick_trace_color(rgb);
+                }
+            }
+        }
     }
 }
 
-/// Geometry of the bottom-centre marking palette and optional caliper HUD.
-fn overlay_toolbar_geom(rect: Rect, show_hud: bool) -> (Rect, Option<Rect>) {
+/// Geometry of the bottom-centre marking palette and optional HUD (width
+/// selected by the caller: caliper HUD or Trace HUD).
+fn overlay_toolbar_geom(rect: Rect, hud_width: Option<f32>) -> (Rect, Option<Rect>) {
     let button = 32.0;
     let gap = 4.0;
     let n = Tool::ALL.len() as f32;
@@ -731,17 +877,24 @@ fn overlay_toolbar_geom(rect: Rect, show_hud: bool) -> (Rect, Option<Rect>) {
         pos2(rect.center().x - bar_w * 0.5, rect.bottom() - 14.0 - bar_h),
         vec2(bar_w, bar_h),
     );
-    let hud_rect = if show_hud {
-        let w = 296.0;
+    let hud_rect = hud_width.map(|w| {
         let h = 34.0;
-        Some(Rect::from_center_size(
+        Rect::from_center_size(
             pos2(rect.center().x, bar_rect.top() - 8.0 - h * 0.5),
             vec2(w, h),
-        ))
-    } else {
-        None
-    };
+        )
+    });
     (bar_rect, hud_rect)
+}
+
+/// Trace swatch popover rectangle (above its HUD).
+pub fn trace_swatch_popover_geom(hud: Rect) -> Rect {
+    let w = 180.0;
+    let h = 38.0;
+    Rect::from_center_size(
+        pos2(hud.center().x, hud.top() - 6.0 - h * 0.5),
+        vec2(w, h),
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -8,13 +8,14 @@ use eframe::egui::{
 };
 
 use om_annotate::AnnotationKind;
-use om_measure::{distance_px, Calibration, MeasurementKind, Verdict};
+use om_measure::{distance_px, MeasurementKind, Verdict};
 
 use crate::app::OpenMicroApp;
 use crate::icons::{self, Icon};
 use crate::marking::{
-    annotation_bounds, default_callout_offset, hit_annotation, hit_measurement, ink_color,
-    simplify_trace, verdict_color, verdict_text, CanvasPending, Tool, ViewTransform, ACCENT,
+    annotation_bounds, default_callout_offset, format_px_value, hit_annotation, hit_measurement,
+    ink_color, segment_readout, snap_trace_point, verdict_color, verdict_text, CanvasPending,
+    Tool, TraceSnap, ViewTransform, ACCENT,
 };
 use crate::theme::alpha;
 use crate::widgets;
@@ -32,15 +33,6 @@ fn cyan() -> Color32 {
 
 fn pass_green() -> Color32 {
     Color32::from_rgb(0x6F, 0xDD, 0x9A)
-}
-
-/// Text for a measurement value in the current display unit (or `px` when
-/// uncalibrated). Shared with the caliper HUD before a measurement exists.
-pub fn format_px_value(px: f64, cal: Option<&Calibration>, unit: om_measure::LengthUnit) -> String {
-    match cal.filter(|c| c.is_valid()) {
-        Some(c) => unit.format(c.px_to_um(px)),
-        None => format!("{px:.2} px"),
-    }
 }
 
 impl OpenMicroApp {
@@ -68,6 +60,20 @@ impl OpenMicroApp {
             })
             .unwrap_or(false);
         let mut consumed = false;
+        let (shift, alt) = response
+            .ctx
+            .input(|i| (i.modifiers.shift, i.modifiers.alt));
+
+        // Continue hover (Idle Trace tool): nearest visible/unlocked endpoint.
+        if self.mark.tool == Tool::Trace && !over_ui && !self.mark.calib_picking {
+            let p_img = pointer
+                .filter(|p| tr.img_rect.contains(*p))
+                .map(|p| tr.screen_to_image(p));
+            let tol = tr.screen_len_to_image(8.0).max(0.01);
+            self.mark.update_trace_hover(p_img, tol);
+        } else {
+            self.mark.trace_hover = None;
+        }
 
         let draw_tool = self.mark.tool.uses_drag() && !self.mark.calib_picking;
         if draw_tool {
@@ -83,7 +89,6 @@ impl OpenMicroApp {
                             start: p,
                             current: p,
                         },
-                        Tool::Trace => CanvasPending::DragTrace { points: vec![p] },
                         _ => CanvasPending::None,
                     };
                 }
@@ -91,9 +96,7 @@ impl OpenMicroApp {
             if response.dragged_by(PointerButton::Primary)
                 && matches!(
                     self.mark.pending,
-                    CanvasPending::DragRect { .. }
-                        | CanvasPending::DragArrow { .. }
-                        | CanvasPending::DragTrace { .. }
+                    CanvasPending::DragRect { .. } | CanvasPending::DragArrow { .. }
                 )
             {
                 consumed = true;
@@ -102,16 +105,6 @@ impl OpenMicroApp {
                     match &mut self.mark.pending {
                         CanvasPending::DragRect { current, .. }
                         | CanvasPending::DragArrow { current, .. } => *current = p,
-                        CanvasPending::DragTrace { points } => {
-                            if points.len() < 4000
-                                && points
-                                    .last()
-                                    .map(|last| distance_px(*last, p) >= 2.0)
-                                    .unwrap_or(true)
-                            {
-                                points.push(p);
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -119,9 +112,7 @@ impl OpenMicroApp {
             if response.drag_stopped_by(PointerButton::Primary)
                 && matches!(
                     self.mark.pending,
-                    CanvasPending::DragRect { .. }
-                        | CanvasPending::DragArrow { .. }
-                        | CanvasPending::DragTrace { .. }
+                    CanvasPending::DragRect { .. } | CanvasPending::DragArrow { .. }
                 )
             {
                 self.finish_pending_drag(tr, dims);
@@ -129,10 +120,21 @@ impl OpenMicroApp {
             }
         }
 
-        if response.clicked() {
+        // Double-click while Trace is armed finishes the open path (never adds a
+        // duplicate vertex); elsewhere it keeps its existing behavior.
+        if response.double_clicked() && self.mark.tool == Tool::Trace {
+            if !over_ui {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if tr.img_rect.contains(pos) {
+                        self.mark.finish_trace_path();
+                    }
+                }
+            }
+            consumed = true;
+        } else if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 if !over_ui {
-                    self.canvas_click_at(pos, tr, dims);
+                    self.canvas_click_at(pos, tr, dims, shift, alt);
                 }
             }
         }
@@ -159,13 +161,6 @@ impl OpenMicroApp {
                     self.mark.select_annotation(id);
                 }
             }
-            CanvasPending::DragTrace { points } => {
-                let simplified = simplify_trace(&points, 3.0, 500);
-                if simplified.len() >= 2 {
-                    let id = self.mark.annotations.add_trace(simplified);
-                    self.mark.select_annotation(id);
-                }
-            }
             other => {
                 // Nothing else should be pending here; keep calibration picks.
                 if matches!(other, CanvasPending::CalibrationFirst { .. }) {
@@ -177,7 +172,14 @@ impl OpenMicroApp {
     }
 
     /// A plain click on the canvas at screen position `pos`.
-    pub fn canvas_click_at(&mut self, pos: Pos2, tr: ViewTransform, dims: [u32; 2]) {
+    pub fn canvas_click_at(
+        &mut self,
+        pos: Pos2,
+        tr: ViewTransform,
+        dims: [u32; 2],
+        shift: bool,
+        alt: bool,
+    ) {
         let p = tr.screen_to_image_clamped(pos, dims);
         let inside = tr.img_rect.contains(pos);
 
@@ -267,7 +269,16 @@ impl OpenMicroApp {
                 }
             }
             // Drag tools create nothing on a plain click.
-            Tool::Highlight | Tool::Arrow | Tool::Trace => {}
+            Tool::Highlight | Tool::Arrow => {}
+            Tool::Trace => {
+                if !inside {
+                    return;
+                }
+                // While a Trace path is open, primary drags never pan (handled
+                // in the canvas) and clicks only commit vertices here.
+                let min = tr.screen_len_to_image(4.0).max(0.001);
+                let _ = self.mark.trace_click_path(p, min, dims, shift, alt);
+            }
         }
     }
 
@@ -501,7 +512,10 @@ impl OpenMicroApp {
                         let pts: Vec<Pos2> =
                             points.iter().map(|p| tr.image_to_screen(*p)).collect();
                         painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.2, keyline())));
-                        painter.add(egui::Shape::line(pts, Stroke::new(2.0, ink)));
+                        painter.add(egui::Shape::line(pts.clone(), Stroke::new(2.0, ink)));
+                        for p in &pts {
+                            painter.circle_filled(*p, 1.6, ink);
+                        }
                     } else if let Some(p) = points.first() {
                         painter.circle_filled(tr.image_to_screen(*p), 2.5, ink);
                     }
@@ -610,10 +624,27 @@ impl OpenMicroApp {
     }
 
     /// Rubber bands and in-progress markers for the active gesture.
-    pub fn paint_pending(&self, painter: &Painter, tr: ViewTransform, pointer: Option<Pos2>) {
+    pub fn paint_pending(
+        &self,
+        painter: &Painter,
+        tr: ViewTransform,
+        pointer: Option<Pos2>,
+        dims: [u32; 2],
+        shift: bool,
+    ) {
         let ptr_img = pointer.map(|p| tr.screen_to_image(p));
         match &self.mark.pending {
-            CanvasPending::None => {}
+            CanvasPending::None => {
+                // Continue hover halo around a visible unlocked trace endpoint.
+                if self.mark.tool == Tool::Trace {
+                    if let Some(hit) = &self.mark.trace_hover {
+                        let c = tr.image_to_screen(hit.endpoint);
+                        let ink = Color32::from_rgb(hit.color[0], hit.color[1], hit.color[2]);
+                        painter.circle_filled(c, 9.0, alpha(ink, 42));
+                        painter.circle_stroke(c, 9.0, Stroke::new(2.0, alpha(ink, 235)));
+                    }
+                }
+            }
             CanvasPending::DragRect { start, current } => {
                 let r = tr.image_rect_to_screen([
                     start[0].min(current[0]),
@@ -647,14 +678,60 @@ impl OpenMicroApp {
                 let b = tr.image_to_screen(*current);
                 draw_caliper_line(painter, a, b, cyan(), true, true);
             }
-            CanvasPending::DragTrace { points } => {
-                let mut pts: Vec<Pos2> = points.iter().map(|p| tr.image_to_screen(*p)).collect();
-                if let Some(pi) = ptr_img {
-                    pts.push(tr.image_to_screen(pi));
+            CanvasPending::PathOpen {
+                points,
+                color,
+                continue_id: _,
+            } => {
+                let ink = Color32::from_rgb(color[0], color[1], color[2]);
+                let snap = self.mark.trace.snap;
+                // Committed open legs + vertex markers.
+                if points.len() >= 2 {
+                    let pts: Vec<Pos2> =
+                        points.iter().map(|p| tr.image_to_screen(*p)).collect();
+                    painter.add(egui::Shape::line(pts, Stroke::new(4.2, keyline())));
+                    let pts: Vec<Pos2> = points.iter().map(|p| tr.image_to_screen(*p)).collect();
+                    painter.add(egui::Shape::line(pts, Stroke::new(2.0, ink)));
                 }
-                if pts.len() >= 2 {
-                    painter.add(egui::Shape::line(pts.clone(), Stroke::new(4.0, keyline())));
-                    painter.add(egui::Shape::line(pts, Stroke::new(1.8, cyan())));
+                for p in points {
+                    let sp = tr.image_to_screen(*p);
+                    painter.circle_filled(sp, 2.6, keyline());
+                    painter.circle_filled(sp, 1.7, ink);
+                }
+                // Rubber-band preview of the current snapped leg.
+                if let (Some(ptr), Some(last)) = (pointer, points.last().copied()) {
+                    let pointer_img = tr.screen_to_image_clamped(ptr, dims);
+                    let preview = snap_trace_point(last, pointer_img, snap, shift, dims);
+                    let free = shift || snap == TraceSnap::Free;
+                    if distance_px(last, preview) > 1e-4 {
+                        let a = tr.image_to_screen(last);
+                        let b = tr.image_to_screen(preview);
+                        painter.line_segment(
+                            [a, b],
+                            Stroke::new(4.2, alpha(keyline(), 98)),
+                        );
+                        painter.line_segment([a, b], Stroke::new(2.0, alpha(ink, 166)));
+                    }
+                    let end = tr.image_to_screen(preview);
+                    painter.circle_filled(end, 3.0, alpha(ink, 180));
+                    let ring = if free {
+                        alpha(Color32::from_rgb(0xA3, 0xA9, 0xB0), 190)
+                    } else {
+                        ACCENT
+                    };
+                    painter.circle_stroke(end, 6.0, Stroke::new(1.8, ring));
+                    let mode_eff = if shift { TraceSnap::Free } else { snap };
+                    let min_len = tr.screen_len_to_image(4.0);
+                    if let Some(text) = segment_readout(
+                        last,
+                        preview,
+                        mode_eff,
+                        self.mark.calibration.as_ref(),
+                        self.mark.display_unit,
+                        min_len,
+                    ) {
+                        paint_readout_chip(painter, ptr, &text, ink);
+                    }
                 }
             }
             CanvasPending::CaliperFirst { p1 } => {
@@ -834,6 +911,31 @@ impl OpenMicroApp {
 // ---------------------------------------------------------------------------
 // Painted helpers
 // ---------------------------------------------------------------------------
+
+/// Trace readout chip: small dark pill placed 14 px up-right of the cursor,
+/// clamped to the canvas. Returns the painted rectangle.
+pub fn paint_readout_chip(painter: &Painter, cursor: Pos2, text: &str, color: Color32) -> Rect {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        FontId::new(10.5, FontFamily::Monospace),
+        color,
+    );
+    let size = galley.size() + vec2(12.0, 8.0);
+    let clip = painter.clip_rect();
+    let mut min = pos2(cursor.x + 14.0, cursor.y - 14.0 - size.y);
+    min.x = min.x.clamp(clip.left() + 4.0, (clip.right() - size.x - 4.0).max(clip.left() + 4.0));
+    min.y = min.y.clamp(clip.top() + 4.0, (clip.bottom() - size.y - 4.0).max(clip.top() + 4.0));
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, CornerRadius::same(5), alpha(CHIP_BG, 238));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, alpha(color, 170)),
+        StrokeKind::Inside,
+    );
+    painter.galley(pos2(rect.left() + 6.0, rect.top() + 4.0), galley, color);
+    rect
+}
 
 /// Midpoint chip anchor, offset perpendicular to the line (preferring "above").
 fn chip_center(a: Pos2, b: Pos2) -> Pos2 {

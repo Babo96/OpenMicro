@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{vec2, Color32, Pos2, Rect, Vec2};
-use om_annotate::{palette, Annotation, AnnotationDocument, AnnotationKind};
+use om_annotate::{palette, Annotation, AnnotationDocument, AnnotationKind, DEFAULT_INK};
 use om_measure::{
     distance_px, evaluate_with_unit, Calibration, EvaluatedMeasurement, LengthUnit, Measurement,
     MeasurementDocument, MeasurementKind, Tolerance, Verdict,
@@ -86,7 +86,9 @@ impl Tool {
             Tool::Highlight => "Highlight: drag a rectangle around the area of interest",
             Tool::Arrow => "Arrow: drag from the tail to the point you want to call out",
             Tool::Pin => "Pin: click to drop a pin dot",
-            Tool::Trace => "Trace: drag along a track or pin row · released stroke is simplified",
+            Tool::Trace => {
+                "Trace: click points · Enter finish · Backspace undo point · Esc cancel · Shift free angle"
+            }
             Tool::QuickCaliper => {
                 "Quick Caliper: click two points · click again for the next · K pins · Esc cancels"
             }
@@ -99,8 +101,193 @@ impl Tool {
 
     /// Tools that draw their geometry with a press-drag-release gesture.
     pub fn uses_drag(self) -> bool {
-        matches!(self, Tool::Highlight | Tool::Arrow | Tool::Trace)
+        matches!(self, Tool::Highlight | Tool::Arrow)
     }
+}
+
+/// PCB path-tracing angle snapping mode (persists per viewer for the session).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TraceSnap {
+    /// 45° increments relative to the last committed vertex (default).
+    #[default]
+    Snap45,
+    /// Nearest axis (±x / ±y).
+    Ortho90,
+    /// Unconstrained pointer position.
+    Free,
+}
+
+impl TraceSnap {
+    pub const ALL: [(TraceSnap, &'static str); 3] = [
+        (TraceSnap::Snap45, "45°"),
+        (TraceSnap::Ortho90, "90°"),
+        (TraceSnap::Free, "Free"),
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            TraceSnap::Snap45 => "45°",
+            TraceSnap::Ortho90 => "90°",
+            TraceSnap::Free => "Free",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            TraceSnap::Snap45 => TraceSnap::Ortho90,
+            TraceSnap::Ortho90 => TraceSnap::Free,
+            TraceSnap::Free => TraceSnap::Snap45,
+        }
+    }
+}
+
+/// Path palette cycle order (used only for per-path `next_color` cycling).
+pub const TRACE_PALETTE: [[u8; 3]; 6] = [
+    palette::SILKSCREEN,
+    palette::MARKER_YELLOW,
+    palette::CORAL,
+    palette::SKY,
+    palette::MAGENTA,
+    palette::MINT,
+];
+
+/// Human names matching [`TRACE_PALETTE`] order.
+pub const TRACE_PALETTE_NAMES: [&str; 6] = [
+    "Silkscreen",
+    "Marker yellow",
+    "Coral",
+    "Sky",
+    "Magenta",
+    "Mint",
+];
+
+/// Display name for an ink colour (falls back to `"Custom"`).
+#[allow(dead_code)]
+pub fn trace_ink_name(color: [u8; 3]) -> &'static str {
+    TRACE_PALETTE
+        .iter()
+        .position(|c| *c == color)
+        .map(|i| TRACE_PALETTE_NAMES[i])
+        .unwrap_or("Custom")
+}
+
+/// `#RRGGBB` hex string for an ink colour.
+pub fn trace_ink_hex(color: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2])
+}
+
+/// Next palette ink after `current`; non-palette colours fall back to silk.
+pub fn next_trace_color(current: [u8; 3]) -> [u8; 3] {
+    match TRACE_PALETTE.iter().position(|c| *c == current) {
+        Some(i) => TRACE_PALETTE[(i + 1) % TRACE_PALETTE.len()],
+        None => palette::SILKSCREEN,
+    }
+}
+
+/// Per-viewer Trace tool options (snap mode, next path colour, swatch popover).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceUiState {
+    pub snap: TraceSnap,
+    /// Colour the next NEW path will use.
+    pub next_color: [u8; 3],
+    pub swatch_open: bool,
+    /// (active layer id, its ink) last used to initialize `next_color`.
+    pub color_source: Option<(Option<u64>, [u8; 3])>,
+}
+
+impl Default for TraceUiState {
+    fn default() -> Self {
+        Self {
+            snap: TraceSnap::Snap45,
+            next_color: palette::SILKSCREEN,
+            swatch_open: false,
+            color_source: None,
+        }
+    }
+}
+
+impl TraceUiState {
+    /// Re-initialize `next_color` from the active layer ink when the active
+    /// layer or its ink changed. Manual picks remain until then.
+    pub fn sync_layer(&mut self, layer_id: Option<u64>, ink: [u8; 3]) {
+        let source = (layer_id, ink);
+        if self.color_source != Some(source) {
+            self.color_source = Some(source);
+            self.next_color = ink;
+        }
+    }
+
+    pub fn cycle_snap(&mut self) {
+        self.snap = self.snap.cycle();
+    }
+
+    /// Record the current active layer source without touching `next_color`
+    /// (used after auto-creating the first layer when finishing a new path).
+    pub fn adopt_layer_source(&mut self, layer_id: Option<u64>, ink: [u8; 3]) {
+        self.color_source = Some((layer_id, ink));
+    }
+}
+
+/// An open click-to-click path owned by the Trace tool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenTracePath {
+    pub points: Vec<[f32; 2]>,
+    pub color: [u8; 3],
+    /// Existing trace being extended in place (Continue), else `None`.
+    pub continue_id: Option<u64>,
+}
+
+/// Endpoint hit for the Continue hover (Idle Trace tool).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TraceEndpointHit {
+    pub id: u64,
+    pub color: [u8; 3],
+    /// Index of the hovered endpoint in the trace's point list (0 or last).
+    pub endpoint_index: usize,
+    pub endpoint: [f32; 2],
+    pub points: Vec<[f32; 2]>,
+}
+
+impl TraceEndpointHit {
+    /// Build the open path for continuing this trace from the hovered endpoint.
+    /// Points are ordered so the clicked endpoint is the last point; reversing
+    /// when the first point was clicked.
+    pub fn open_path(&self) -> OpenTracePath {
+        let mut points = self.points.clone();
+        if self.endpoint_index == 0 && points.len() > 1 {
+            points.reverse();
+        }
+        OpenTracePath {
+            points,
+            color: self.color,
+            continue_id: Some(self.id),
+        }
+    }
+}
+
+/// Outcome of a Trace click (see [`trace_click`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceClickOutcome {
+    Started,
+    Continued(u64),
+    Added,
+    Ignored,
+}
+
+/// Outcome of finishing an open Trace path (see [`finish_trace`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TraceFinish {
+    None,
+    New {
+        points: Vec<[f32; 2]>,
+        color: [u8; 3],
+    },
+    Extend {
+        id: u64,
+        points: Vec<[f32; 2]>,
+        color: [u8; 3],
+    },
 }
 
 /// Quick Caliper measurement kind chosen on the caliper HUD.
@@ -133,8 +320,11 @@ pub enum CanvasPending {
         start: [f32; 2],
         current: [f32; 2],
     },
-    DragTrace {
+    /// Open click-to-click Trace path (straight snapped legs until finished).
+    PathOpen {
         points: Vec<[f32; 2]>,
+        color: [u8; 3],
+        continue_id: Option<u64>,
     },
     /// Quick Caliper first click.
     CaliperFirst {
@@ -279,6 +469,10 @@ pub struct MarkingState {
     pub pinned: Vec<u64>,
     pub pending: CanvasPending,
     pub text_entry: Option<TextEntry>,
+    /// Trace tool options: snap mode, next path colour, swatch popover.
+    pub trace: TraceUiState,
+    /// Endpoint hover for Continue (Idle Trace tool).
+    pub trace_hover: Option<TraceEndpointHit>,
 
     // Calibration wizard / window state
     pub calib_window: bool,
@@ -323,6 +517,8 @@ impl MarkingState {
             pinned: Vec::new(),
             pending: CanvasPending::None,
             text_entry: None,
+            trace: TraceUiState::default(),
+            trace_hover: None,
             calib_window: false,
             calib_picking: false,
             calib_known: "2.54".to_string(),
@@ -350,12 +546,27 @@ impl MarkingState {
         self.commit_text_entry();
         self.tool = tool;
         self.pending = CanvasPending::None;
+        self.trace_hover = None;
+        if tool != Tool::Trace {
+            self.trace.swatch_open = false;
+        }
         self.calib_picking = false;
     }
 
-    /// Esc: commit any open label, cancel pending drag/pick and return to Select.
-    /// Returns `true` when something was cancelled.
+    /// Esc: close the Trace swatch popover first, then discard an open Trace
+    /// path (staying armed); otherwise commit any open label, cancel pending
+    /// drag/pick and return to Select. Returns `true` when something was
+    /// cancelled.
     pub fn escape(&mut self) -> bool {
+        if self.trace.swatch_open {
+            self.trace.swatch_open = false;
+            return true;
+        }
+        if matches!(self.pending, CanvasPending::PathOpen { .. }) {
+            self.pending = CanvasPending::None;
+            self.trace_hover = None;
+            return true;
+        }
         let had = self.tool != Tool::Select
             || self.pending != CanvasPending::None
             || self.text_entry.is_some()
@@ -363,6 +574,7 @@ impl MarkingState {
         self.commit_text_entry();
         self.pending = CanvasPending::None;
         self.calib_picking = false;
+        self.trace_hover = None;
         self.tool = Tool::Select;
         had
     }
@@ -406,8 +618,13 @@ impl MarkingState {
     }
 
     /// Delete the selected measurement (else annotation). Returns `true` if
-    /// anything was removed. Annotations are removed with undo support.
+    /// anything was removed. Annotations are removed with undo support. While a
+    /// Trace path is open, Backspace/Delete pops its last vertex instead and
+    /// never deletes a prior selection.
     pub fn delete_selected(&mut self) -> bool {
+        if matches!(self.pending, CanvasPending::PathOpen { .. }) {
+            return self.undo_trace_point();
+        }
         if let Some(id) = self.selected_annotation.take() {
             if self.annotations.remove_annotation(id) {
                 self.text_entry = None;
@@ -454,6 +671,12 @@ impl MarkingState {
     }
 
     pub fn undo(&mut self) -> bool {
+        // While a Trace path is open, undo pops its last vertex and never
+        // touches committed document history.
+        if matches!(self.pending, CanvasPending::PathOpen { .. }) {
+            self.undo_trace_point();
+            return true;
+        }
         // Undo while typing drops the open editor instead of committing it.
         self.text_entry = None;
         let ok = self.annotations.undo();
@@ -464,6 +687,10 @@ impl MarkingState {
     }
 
     pub fn redo(&mut self) -> bool {
+        // Redo is ignored while a Trace path is open.
+        if matches!(self.pending, CanvasPending::PathOpen { .. }) {
+            return false;
+        }
         self.text_entry = None;
         let ok = self.annotations.redo();
         if ok {
@@ -610,6 +837,153 @@ impl MarkingState {
         let n = self.annotations.layers.len();
         self.annotations
             .add_layer(format!("Layer {}", n + 1), inks[n % inks.len()])
+    }
+
+    // ------------------------------------------------------------------ trace
+
+    /// True while a Trace path is open (click-to-click in progress).
+    pub fn trace_path_open(&self) -> bool {
+        matches!(self.pending, CanvasPending::PathOpen { .. })
+    }
+
+    /// Initialize/refresh `next_color` from the active layer's ink.
+    pub fn sync_trace_layer(&mut self) {
+        let (layer_id, ink) = self.active_layer_ink();
+        self.trace.sync_layer(layer_id, ink);
+    }
+
+    fn active_layer_ink(&self) -> (Option<u64>, [u8; 3]) {
+        match self
+            .annotations
+            .active_layer_id
+            .and_then(|id| self.annotations.layer(id))
+        {
+            Some(l) => (Some(l.id), l.color),
+            None => (None, DEFAULT_INK),
+        }
+    }
+
+    /// Remember the current active layer without resetting `next_color`
+    /// (after adding a trace auto-created the first layer).
+    fn adopt_trace_layer_source(&mut self) {
+        let (layer_id, ink) = self.active_layer_ink();
+        self.trace.adopt_layer_source(layer_id, ink);
+    }
+
+    /// Colour shown in the Trace HUD swatch: open path colour, else next_color.
+    pub fn trace_hud_color(&self) -> [u8; 3] {
+        trace_hud_color(&self.pending, self.trace.next_color)
+    }
+
+    /// Recompute the Continue hover (Idle Trace tool) from an image point.
+    pub fn update_trace_hover(&mut self, p_img: Option<[f32; 2]>, tol_img: f32) {
+        if self.tool == Tool::Trace {
+            self.sync_trace_layer();
+        }
+        self.trace_hover = if self.tool == Tool::Trace
+            && !matches!(self.pending, CanvasPending::PathOpen { .. })
+            && self.text_entry.is_none()
+            && !self.calib_picking
+        {
+            p_img.and_then(|p| trace_endpoint_at(&self.annotations, p, tol_img))
+        } else {
+            None
+        };
+    }
+
+    /// Route a Trace click at clamped image point `p` (min leg length in image
+    /// px, `dims` for border clipping, Shift = free angle, Alt = force new).
+    pub fn trace_click_path(
+        &mut self,
+        p: [f32; 2],
+        min_len: f32,
+        dims: [u32; 2],
+        shift: bool,
+        alt: bool,
+    ) -> TraceClickOutcome {
+        if !matches!(self.pending, CanvasPending::PathOpen { .. }) {
+            self.sync_trace_layer();
+        }
+        let hover = self.trace_hover.clone();
+        let mut next_color = self.trace.next_color;
+        let outcome = trace_click(
+            &mut self.pending,
+            &mut next_color,
+            p,
+            min_len,
+            self.trace.snap,
+            shift,
+            dims,
+            hover.as_ref(),
+            alt,
+        );
+        self.trace.next_color = next_color;
+        if outcome != TraceClickOutcome::Ignored {
+            self.trace_hover = None;
+        }
+        outcome
+    }
+
+    /// Finish the open Trace path (Enter / double-click / HUD). Returns the
+    /// committed annotation id, if any.
+    pub fn finish_trace_path(&mut self) -> Option<u64> {
+        let mut next_color = self.trace.next_color;
+        let finish = finish_trace(&mut self.pending, &mut next_color);
+        self.trace.next_color = next_color;
+        self.trace_hover = None;
+        match finish {
+            TraceFinish::None => None,
+            TraceFinish::New { points, color } => {
+                let id = self.annotations.add_trace_with_color(points, color);
+                self.select_annotation(id);
+                self.adopt_trace_layer_source();
+                Some(id)
+            }
+            TraceFinish::Extend { id, points, .. } => {
+                if self.annotations.update_trace_points(id, points) {
+                    self.select_annotation(id);
+                    Some(id)
+                } else {
+                    Some(id)
+                }
+            }
+        }
+    }
+
+    /// Remove the last vertex of the open path (cancel when only the start
+    /// remains). Returns `false` when no path is open.
+    pub fn undo_trace_point(&mut self) -> bool {
+        let removed = undo_trace_point(&mut self.pending);
+        self.trace_hover = None;
+        removed
+    }
+
+    /// Pick a colour from the Trace swatch popover / HUD. Recolours an existing
+    /// trace in place while continuing, otherwise sets the next/new path color.
+    pub fn pick_trace_color(&mut self, color: [u8; 3]) {
+        self.trace.swatch_open = false;
+        if let CanvasPending::PathOpen {
+            color: open_color,
+            continue_id,
+            ..
+        } = &mut self.pending
+        {
+            *open_color = color;
+            if let Some(id) = *continue_id {
+                let changed = self
+                    .annotations
+                    .annotation(id)
+                    .map(|a| a.color != color)
+                    .unwrap_or(false);
+                if changed {
+                    self.annotations.update_annotation_style(id, Some(color), None);
+                }
+            } else {
+                self.trace.next_color = color;
+            }
+        } else {
+            self.trace.next_color = color;
+        }
     }
 
     // ------------------------------------------------------------ edit buffers
@@ -848,8 +1222,316 @@ pub fn default_callout_offset(scale: f32) -> [f32; 2] {
     [52.0 / s, -38.0 / s]
 }
 
+/// Text for a measurement value in the current display unit (or `px` when
+/// uncalibrated). Shared with the caliper HUD before a measurement exists.
+pub fn format_px_value(px: f64, cal: Option<&Calibration>, unit: LengthUnit) -> String {
+    match cal.filter(|c| c.is_valid()) {
+        Some(c) => unit.format(c.px_to_um(px)),
+        None => format!("{px:.2} px"),
+    }
+}
+
+/// Angle of the segment `start → end` in degrees: 0° = right, clockwise
+/// positive (screen y down), normalized to `[0, 360)`.
+pub fn segment_angle_deg(start: [f32; 2], end: [f32; 2]) -> f32 {
+    let deg = (end[1] - start[1]).atan2(end[0] - start[0]).to_degrees();
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut d = deg.rem_euclid(360.0);
+    if d >= 360.0 || (d - 360.0).abs() < 1e-4 {
+        d = 0.0;
+    }
+    d
+}
+
+/// Clip the straight segment `start → end` to the image rectangle
+/// `[0, w] × [0, h]`, preserving its direction (ray vs border). `start` is
+/// expected inside the rectangle.
+pub fn clip_segment_to_image(start: [f32; 2], end: [f32; 2], dims: [u32; 2]) -> [f32; 2] {
+    let w = dims[0] as f32;
+    let h = dims[1] as f32;
+    let clamp = |p: [f32; 2]| -> [f32; 2] {
+        [
+            if p[0].is_finite() { p[0].clamp(0.0, w) } else { 0.0 },
+            if p[1].is_finite() { p[1].clamp(0.0, h) } else { 0.0 },
+        ]
+    };
+    let inside = |p: [f32; 2]| p[0] >= 0.0 && p[0] <= w && p[1] >= 0.0 && p[1] <= h;
+    if inside(end) {
+        return clamp(end);
+    }
+    if !inside(start) {
+        return clamp(start);
+    }
+    let d = [end[0] - start[0], end[1] - start[1]];
+    if d[0].abs() < 1e-6 && d[1].abs() < 1e-6 {
+        return clamp(start);
+    }
+    let mut t_min = 0.0_f32;
+    let mut t_max = f32::INFINITY;
+    let axes = [(start[0], d[0], w), (start[1], d[1], h)];
+    for (s, dd, max) in axes {
+        if dd.abs() < 1e-6 {
+            if s < 0.0 || s > max {
+                return clamp(start);
+            }
+        } else {
+            let t1 = (0.0 - s) / dd;
+            let t2 = (max - s) / dd;
+            let (lo, hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+            t_min = t_min.max(lo);
+            t_max = t_max.min(hi);
+        }
+    }
+    if t_max < t_min || !t_max.is_finite() {
+        return clamp(start);
+    }
+    let t = t_max.min(1.0).max(t_min).max(0.0);
+    clamp([start[0] + d[0] * t, start[1] + d[1] * t])
+}
+
+/// Snap `pointer` relative to the last committed vertex `start`:
+/// * `Snap45` quantizes the pointer angle to the nearest multiple of 45° and
+///   projects the delta onto that ray (distance follows the pointer).
+/// * `Ortho90` picks the nearest axis (±x / ±y).
+/// * `Free` (or `free_override`, e.g. Shift held) follows the clamped pointer.
+///
+/// Snapped endpoints stop on the image border along the ray, preserving the
+/// angle. The start is never snapped.
+pub fn snap_trace_point(
+    start: [f32; 2],
+    pointer: [f32; 2],
+    mode: TraceSnap,
+    free_override: bool,
+    dims: [u32; 2],
+) -> [f32; 2] {
+    let w = dims[0] as f32;
+    let h = dims[1] as f32;
+    let clamped = [pointer[0].clamp(0.0, w), pointer[1].clamp(0.0, h)];
+    if free_override || mode == TraceSnap::Free {
+        return clamped;
+    }
+    let dx = pointer[0] - start[0];
+    let dy = pointer[1] - start[1];
+    if !dx.is_finite() || !dy.is_finite() || dx.hypot(dy) < 1e-4 {
+        return start;
+    }
+    let end = match mode {
+        TraceSnap::Snap45 => {
+            let step = std::f32::consts::FRAC_PI_4;
+            let ang = (dy.atan2(dx) / step).round() * step;
+            let (ux, uy) = (ang.cos(), ang.sin());
+            let t = (dx * ux + dy * uy).max(0.0);
+            [start[0] + ux * t, start[1] + uy * t]
+        }
+        TraceSnap::Ortho90 => {
+            if dx.abs() >= dy.abs() {
+                [start[0] + dx, start[1]]
+            } else {
+                [start[0], start[1] + dy]
+            }
+        }
+        TraceSnap::Free => clamped,
+    };
+    clip_segment_to_image(start, end, dims)
+}
+
+/// Readout chip text for the current leg, e.g. `45° · 412 px`,
+/// `Free · 12.400 mm`; `None` when the segment is shorter than `min_len_px`.
+pub fn segment_readout(
+    start: [f32; 2],
+    end: [f32; 2],
+    mode: TraceSnap,
+    cal: Option<&Calibration>,
+    unit: LengthUnit,
+    min_len_px: f32,
+) -> Option<String> {
+    let len = distance_px(start, end);
+    if len < f64::from(min_len_px) {
+        return None;
+    }
+    let prefix = if mode == TraceSnap::Free {
+        "Free".to_string()
+    } else {
+        let deg = (segment_angle_deg(start, end).round() as i32).rem_euclid(360);
+        format!("{deg}°")
+    };
+    Some(format!("{prefix} · {}", format_px_value(len, cal, unit)))
+}
+
+/// Colour shown in the Trace HUD swatch: open path colour, else `next_color`.
+pub fn trace_hud_color(pending: &CanvasPending, next_color: [u8; 3]) -> [u8; 3] {
+    match pending {
+        CanvasPending::PathOpen { color, .. } => *color,
+        _ => next_color,
+    }
+}
+
+/// Find the nearest visible, unlocked Trace endpoint within `tol` image pixels
+/// of `p` (Continue hover). Returns the trace + clicked endpoint info.
+pub fn trace_endpoint_at(
+    doc: &AnnotationDocument,
+    p: [f32; 2],
+    tol: f32,
+) -> Option<TraceEndpointHit> {
+    let mut best: Option<(f32, TraceEndpointHit)> = None;
+    for a in doc.visible_annotations() {
+        let unlocked = doc
+            .layer(a.layer_id)
+            .map(|l| !l.locked && l.visible)
+            .unwrap_or(false);
+        if !unlocked {
+            continue;
+        }
+        let AnnotationKind::Trace { points } = &a.kind else {
+            continue;
+        };
+        if points.is_empty() {
+            continue;
+        }
+        let mut candidates = vec![(0usize, points[0])];
+        if points.len() > 1 {
+            candidates.push((points.len() - 1, *points.last().expect("non-empty")));
+        }
+        for (idx, pt) in candidates {
+            let d = dist_point(p, pt);
+            if d <= tol && best.as_ref().map(|(bd, _)| d < *bd).unwrap_or(true) {
+                best = Some((
+                    d,
+                    TraceEndpointHit {
+                        id: a.id,
+                        color: a.color,
+                        endpoint_index: idx,
+                        endpoint: pt,
+                        points: points.clone(),
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, h)| h)
+}
+
+/// Shared Trace click state machine (live + still). `p` is the clamped image
+/// point, `min_len` the minimum leg length in image pixels (≥4 screen px).
+/// `hover_hit` is the Continue target when Idle; `alt` forces a new path.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_click(
+    pending: &mut CanvasPending,
+    next_color: &mut [u8; 3],
+    p: [f32; 2],
+    min_len: f32,
+    snap: TraceSnap,
+    shift: bool,
+    dims: [u32; 2],
+    hover_hit: Option<&TraceEndpointHit>,
+    alt: bool,
+) -> TraceClickOutcome {
+    if let CanvasPending::PathOpen { points, .. } = pending {
+        if points.is_empty() {
+            points.push([
+                p[0].clamp(0.0, dims[0] as f32),
+                p[1].clamp(0.0, dims[1] as f32),
+            ]);
+            return TraceClickOutcome::Started;
+        }
+        let start = *points.last().expect("non-empty");
+        let q = snap_trace_point(start, p, snap, shift, dims);
+        if distance_px(start, q) < f64::from(min_len) {
+            return TraceClickOutcome::Ignored;
+        }
+        points.push(q);
+        return TraceClickOutcome::Added;
+    }
+    if !alt {
+        if let Some(hit) = hover_hit {
+            let open = hit.open_path();
+            *pending = CanvasPending::PathOpen {
+                points: open.points,
+                color: open.color,
+                continue_id: open.continue_id,
+            };
+            return TraceClickOutcome::Continued(hit.id);
+        }
+    }
+    let start = [
+        p[0].clamp(0.0, dims[0] as f32),
+        p[1].clamp(0.0, dims[1] as f32),
+    ];
+    *pending = CanvasPending::PathOpen {
+        points: vec![start],
+        color: *next_color,
+        continue_id: None,
+    };
+    TraceClickOutcome::Started
+}
+
+/// Remove the last open-path vertex; removing the start cancels the path.
+/// Returns `false` when no path is open.
+pub fn undo_trace_point(pending: &mut CanvasPending) -> bool {
+    match pending {
+        CanvasPending::PathOpen { points, .. } => {
+            if points.len() > 1 {
+                points.pop();
+            } else {
+                *pending = CanvasPending::None;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Drop consecutive duplicate vertices and finish the open Trace path.
+/// Clears the pending path; `New` advances `next_color` to the next palette
+/// ink (non-palette → silk), `Extend` keeps it. No valid leg → `None`.
+pub fn finish_trace(pending: &mut CanvasPending, next_color: &mut [u8; 3]) -> TraceFinish {
+    if !matches!(pending, CanvasPending::PathOpen { .. }) {
+        return TraceFinish::None;
+    }
+    let CanvasPending::PathOpen {
+        points,
+        color,
+        continue_id,
+    } = std::mem::take(pending)
+    else {
+        unreachable!();
+    };
+    let mut cleaned: Vec<[f32; 2]> = Vec::with_capacity(points.len());
+    for p in points {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        if let Some(last) = cleaned.last() {
+            if dist_point(*last, p) < 1e-4 {
+                continue;
+            }
+        }
+        cleaned.push(p);
+    }
+    if cleaned.len() < 2 {
+        return TraceFinish::None;
+    }
+    match continue_id {
+        Some(id) => TraceFinish::Extend {
+            id,
+            points: cleaned,
+            color,
+        },
+        None => {
+            *next_color = next_trace_color(color);
+            TraceFinish::New {
+                points: cleaned,
+                color,
+            }
+        }
+    }
+}
+
 /// Simplify a freehand stroke: drop points closer than `min_dist` image pixels
 /// to the last kept point, then thin to at most `max_points` (ends kept).
+#[allow(dead_code)]
 pub fn simplify_trace(points: &[[f32; 2]], min_dist: f32, max_points: usize) -> Vec<[f32; 2]> {
     let mut out: Vec<[f32; 2]> = Vec::new();
     for p in points {
@@ -1452,5 +2134,335 @@ mod tests {
         assert_eq!(back.value_display, "1.270 mm"); // 50 px * 25.4 µm
         assert_eq!(back.verdict, Verdict::Fail);
         assert_eq!(doc.csv().lines().count(), 2);
+    }
+
+    // ------------------------------------------------------------ trace tests
+
+    fn approx(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 0.02 && (a[1] - b[1]).abs() < 0.02
+    }
+
+    #[test]
+    fn snap_45_projects_pointer_onto_all_eight_rays() {
+        let start = [100.0_f32, 100.0];
+        let dims = [400, 400];
+        for k in 0..8 {
+            let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+            let r = 40.0;
+            let pointer = [start[0] + r * ang.cos(), start[1] + r * ang.sin()];
+            let q = snap_trace_point(start, pointer, TraceSnap::Snap45, false, dims);
+            let exp = [start[0] + r * ang.cos(), start[1] + r * ang.sin()];
+            assert!(approx(q, exp), "dir {k}: {q:?} != {exp:?}");
+        }
+        // Projection: off-ray pointer (140, 10) snaps to angle 0 at x = 140.
+        let q = snap_trace_point(start, [140.0, 110.0], TraceSnap::Snap45, false, dims);
+        assert!(approx(q, [140.0, 100.0]), "{q:?}");
+        // Pointer at the start never moves.
+        assert_eq!(snap_trace_point(start, start, TraceSnap::Snap45, false, dims), start);
+    }
+
+    #[test]
+    fn snap_90_picks_nearest_axis_and_free_follows_pointer() {
+        let start = [100.0_f32, 100.0];
+        let dims = [400, 400];
+        let q = snap_trace_point(start, [160.0, 120.0], TraceSnap::Ortho90, false, dims);
+        assert!(approx(q, [160.0, 100.0]), "{q:?}");
+        let q = snap_trace_point(start, [110.0, 40.0], TraceSnap::Ortho90, false, dims);
+        assert!(approx(q, [100.0, 40.0]), "{q:?}");
+        let q = snap_trace_point(start, [130.0, 180.0], TraceSnap::Ortho90, false, dims);
+        assert!(approx(q, [100.0, 180.0]), "{q:?}");
+        let q = snap_trace_point(start, [20.0, 110.0], TraceSnap::Ortho90, false, dims);
+        assert!(approx(q, [20.0, 100.0]), "{q:?}");
+
+        // Free (and Shift override) follows the clamped pointer.
+        let q = snap_trace_point(start, [123.4, 77.7], TraceSnap::Free, false, dims);
+        assert!(approx(q, [123.4, 77.7]), "{q:?}");
+        let q = snap_trace_point(start, [123.4, 77.7], TraceSnap::Snap45, true, dims);
+        assert!(approx(q, [123.4, 77.7]), "{q:?}");
+        let q = snap_trace_point(start, [999.0, -50.0], TraceSnap::Free, false, dims);
+        assert_eq!(q, [400.0, 0.0]);
+    }
+
+    #[test]
+    fn snap_clips_to_border_along_ray_preserving_angle() {
+        let dims = [100, 100];
+        // 45° from (80,80) towards (120,120) stops at (100,100).
+        let q = snap_trace_point([80.0, 80.0], [120.0, 120.0], TraceSnap::Snap45, false, dims);
+        assert!(approx(q, [100.0, 100.0]), "{q:?}");
+        assert!((segment_angle_deg([80.0, 80.0], q) - 45.0).abs() < 0.05);
+        // 90° horizontal stops at the right border, still horizontal.
+        let q = snap_trace_point([50.0, 50.0], [150.0, 60.0], TraceSnap::Ortho90, false, dims);
+        assert!(approx(q, [100.0, 50.0]), "{q:?}");
+        assert!((segment_angle_deg([50.0, 50.0], q) - 0.0).abs() < 0.05);
+        // 225° ray exits the left border at (0, 30) from (20, 50).
+        let q = snap_trace_point([20.0, 50.0], [-30.0, 0.0], TraceSnap::Snap45, false, dims);
+        assert!(approx(q, [0.0, 30.0]), "{q:?}");
+        assert!((segment_angle_deg([20.0, 50.0], q) - 225.0).abs() < 0.05);
+        // Free clamps to the border too.
+        let q = snap_trace_point([20.0, 50.0], [200.0, 150.0], TraceSnap::Free, false, dims);
+        assert!(approx(q, [100.0, 100.0]), "{q:?}");
+    }
+
+    #[test]
+    fn angle_and_readout_px_vs_mm() {
+        let o = [0.0_f32, 0.0];
+        let cases = [
+            ([10.0, 0.0], 0.0),
+            ([10.0, 10.0], 45.0),
+            ([0.0, 10.0], 90.0),
+            ([-10.0, 10.0], 135.0),
+            ([-10.0, 0.0], 180.0),
+            ([0.0, -10.0], 270.0),
+        ];
+        for (p, exp) in cases {
+            assert!((segment_angle_deg(o, p) - exp).abs() < 0.01, "{p:?}: {}", segment_angle_deg(o, p));
+        }
+        // 359° normalization.
+        let a = (-1.0_f32).to_radians();
+        let p359 = [100.0 * a.cos(), 100.0 * a.sin()];
+        assert!((segment_angle_deg(o, p359) - 359.0).abs() < 0.01);
+        assert_eq!(
+            segment_readout(o, [100.0, 0.0], TraceSnap::Snap45, None, LengthUnit::Millimeters, 4.0).as_deref(),
+            Some("0° · 100.00 px")
+        );
+        assert_eq!(
+            segment_readout(o, [0.0, 100.0], TraceSnap::Ortho90, None, LengthUnit::Millimeters, 4.0).as_deref(),
+            Some("90° · 100.00 px")
+        );
+        assert_eq!(
+            segment_readout(o, [-10.0, 10.0], TraceSnap::Snap45, None, LengthUnit::Millimeters, 4.0).as_deref(),
+            Some("135° · 14.14 px")
+        );
+        assert_eq!(
+            segment_readout(o, [10.0, 0.0], TraceSnap::Free, None, LengthUnit::Millimeters, 4.0).as_deref(),
+            Some("Free · 10.00 px")
+        );
+        // Hidden when shorter than the minimum leg length.
+        assert!(segment_readout(o, [2.0, 0.0], TraceSnap::Snap45, None, LengthUnit::Millimeters, 4.0).is_none());
+        // Calibrated readout uses mm (25.4 µm/px).
+        let cal = Calibration::new(25.4, None).unwrap();
+        let text = segment_readout(o, [100.0, 0.0], TraceSnap::Snap45, Some(&cal), LengthUnit::Millimeters, 4.0).unwrap();
+        assert!(text.starts_with("0° · ") && text.ends_with(" mm"), "{text}");
+        assert!(text.contains("2.540"), "{text}");
+        let text = segment_readout(o, [100.0, 0.0], TraceSnap::Free, Some(&cal), LengthUnit::Millimeters, 4.0).unwrap();
+        assert!(text.starts_with("Free · "), "{text}");
+    }
+
+    #[test]
+    fn color_cycle_and_layer_sync() {
+        let expected = [
+            palette::MARKER_YELLOW,
+            palette::CORAL,
+            palette::SKY,
+            palette::MAGENTA,
+            palette::MINT,
+            palette::SILKSCREEN,
+        ];
+        let mut c = palette::SILKSCREEN;
+        for e in expected {
+            c = next_trace_color(c);
+            assert_eq!(c, e);
+        }
+        // Non-palette starting colour falls to silk after use.
+        assert_eq!(next_trace_color([1, 2, 3]), palette::SILKSCREEN);
+        assert_eq!(trace_ink_name(palette::CORAL), "Coral");
+        assert_eq!(trace_ink_hex(palette::SKY), "#6CB6FF");
+
+        let mut t = TraceUiState::default();
+        assert_eq!(t.snap, TraceSnap::Snap45);
+        t.sync_layer(Some(1), palette::MARKER_YELLOW);
+        assert_eq!(t.next_color, palette::MARKER_YELLOW);
+        // Manual pick survives repeated syncs of the same layer/ink.
+        t.next_color = palette::CORAL;
+        t.sync_layer(Some(1), palette::MARKER_YELLOW);
+        assert_eq!(t.next_color, palette::CORAL);
+        // A layer change or layer ink change re-initializes next_color.
+        t.sync_layer(Some(2), palette::MARKER_YELLOW);
+        assert_eq!(t.next_color, palette::MARKER_YELLOW);
+        t.next_color = palette::CORAL;
+        t.sync_layer(Some(2), palette::SKY);
+        assert_eq!(t.next_color, palette::SKY);
+        t.cycle_snap();
+        assert_eq!(t.snap, TraceSnap::Ortho90);
+        t.cycle_snap();
+        assert_eq!(t.snap, TraceSnap::Free);
+        t.cycle_snap();
+        assert_eq!(t.snap, TraceSnap::Snap45);
+    }
+
+    #[test]
+    fn trace_state_machine_click_undo_finish_cancel() {
+        let dims = [400, 400];
+        let mut pending = CanvasPending::None;
+        let mut next_color = palette::SILKSCREEN;
+
+        // Start at the clamped cursor; short legs are ignored.
+        assert_eq!(
+            trace_click(&mut pending, &mut next_color, [10.0, 10.0], 4.0, TraceSnap::Snap45, false, dims, None, false),
+            TraceClickOutcome::Started
+        );
+        assert_eq!(
+            trace_click(&mut pending, &mut next_color, [12.0, 10.0], 4.0, TraceSnap::Snap45, false, dims, None, false),
+            TraceClickOutcome::Ignored
+        );
+        assert!(matches!(&pending, CanvasPending::PathOpen { points, .. } if points.len() == 1));
+        // 45° snapped leg.
+        assert_eq!(
+            trace_click(&mut pending, &mut next_color, [40.0, 20.0], 4.0, TraceSnap::Snap45, false, dims, None, false),
+            TraceClickOutcome::Added
+        );
+        match &pending {
+            CanvasPending::PathOpen { points, color, continue_id } => {
+                assert_eq!(points.len(), 2);
+                assert!(approx(points[0], [10.0, 10.0]));
+                assert!(approx(points[1], [40.0, 10.0]));
+                assert_eq!(*color, palette::SILKSCREEN);
+                assert_eq!(*continue_id, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Backspace/undo removes the last vertex; removing the start cancels.
+        assert!(undo_trace_point(&mut pending));
+        assert!(matches!(&pending, CanvasPending::PathOpen { points, .. } if points.len() == 1));
+        assert!(undo_trace_point(&mut pending));
+        assert_eq!(pending, CanvasPending::None);
+        assert!(!undo_trace_point(&mut pending));
+
+        // Finish with no valid leg creates nothing and does not advance colour.
+        trace_click(&mut pending, &mut next_color, [10.0, 10.0], 4.0, TraceSnap::Snap45, false, dims, None, false);
+        assert_eq!(finish_trace(&mut pending, &mut next_color), TraceFinish::None);
+        assert_eq!(pending, CanvasPending::None);
+        assert_eq!(next_color, palette::SILKSCREEN);
+
+        // New path finish advances next_color in palette order.
+        trace_click(&mut pending, &mut next_color, [10.0, 10.0], 4.0, TraceSnap::Snap45, false, dims, None, false);
+        trace_click(&mut pending, &mut next_color, [50.0, 10.0], 4.0, TraceSnap::Snap45, false, dims, None, false);
+        match finish_trace(&mut pending, &mut next_color) {
+            TraceFinish::New { points, color } => {
+                assert_eq!(points, vec![[10.0, 10.0], [50.0, 10.0]]);
+                assert_eq!(color, palette::SILKSCREEN);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(next_color, palette::MARKER_YELLOW);
+        assert_eq!(pending, CanvasPending::None);
+
+        // Cancel via Esc path (pending cleared) consumes no colour.
+        trace_click(&mut pending, &mut next_color, [20.0, 20.0], 4.0, TraceSnap::Snap45, false, dims, None, false);
+        pending = CanvasPending::None;
+        assert_eq!(next_color, palette::MARKER_YELLOW);
+    }
+
+    #[test]
+    fn continue_endpoint_hit_nearest_reverse_and_excludes_locked_hidden() {
+        let mut doc = AnnotationDocument::new();
+        let layer = doc.add_layer("L1", palette::SILKSCREEN);
+        let a = doc.add_trace_with_color(vec![[10.0, 10.0], [50.0, 10.0]], palette::CORAL);
+        let b = doc.add_trace_with_color(vec![[100.0, 100.0], [100.0, 50.0]], palette::SKY);
+        // Nearest endpoint picks trace b's first point (100, 100).
+        let hit = trace_endpoint_at(&doc, [101.0, 99.0], 8.0).expect("hit");
+        assert_eq!(hit.id, b);
+        assert_eq!(hit.endpoint_index, 0);
+        let open = hit.open_path();
+        assert_eq!(open.continue_id, Some(b));
+        assert_eq!(open.color, palette::SKY);
+        // Reversed so the clicked endpoint is last (append extends from it).
+        assert_eq!(open.points, vec![[100.0, 50.0], [100.0, 100.0]]);
+        assert_eq!(open.points.last(), Some(&hit.endpoint));
+        // Endpoint hit on last point keeps order.
+        let hit = trace_endpoint_at(&doc, [50.0, 10.0], 8.0).expect("hit");
+        assert_eq!(hit.id, a);
+        assert_eq!(hit.endpoint_index, 1);
+        assert_eq!(hit.open_path().points, vec![[10.0, 10.0], [50.0, 10.0]]);
+        // Nothing within tolerance.
+        assert!(trace_endpoint_at(&doc, [200.0, 200.0], 8.0).is_none());
+        // Locked layer is excluded.
+        assert!(doc.set_layer_locked(layer, true));
+        assert!(trace_endpoint_at(&doc, [50.0, 10.0], 8.0).is_none());
+        assert!(doc.set_layer_locked(layer, false));
+        // Hidden layer is excluded.
+        assert!(doc.set_layer_visible(layer, false));
+        assert!(trace_endpoint_at(&doc, [50.0, 10.0], 8.0).is_none());
+    }
+
+    #[test]
+    fn live_marking_state_path_click_finish_continue_undo() {
+        let mut s = MarkingState::new();
+        s.set_tool(Tool::Trace);
+        s.sync_trace_layer();
+        assert_eq!(s.trace.next_color, palette::SILKSCREEN);
+        let dims = [400, 400];
+        // Start + two snapped legs.
+        assert_eq!(s.trace_click_path([10.0, 10.0], 4.0, dims, false, false), TraceClickOutcome::Started);
+        assert_eq!(s.trace_click_path([50.0, 30.0], 4.0, dims, false, false), TraceClickOutcome::Added);
+        assert_eq!(s.trace_click_path([80.0, 30.0], 4.0, dims, false, false), TraceClickOutcome::Added);
+        // Undo pops a vertex, not document history.
+        let depth = s.annotations.undo_depth();
+        assert!(s.undo());
+        assert_eq!(s.annotations.undo_depth(), depth);
+        assert!(matches!(&s.pending, CanvasPending::PathOpen { points, .. } if points.len() == 2));
+        assert!(!s.redo(), "redo ignored while open");
+        let id = s.finish_trace_path().expect("trace committed");
+        assert_eq!(s.selected_annotation, Some(id));
+        assert_eq!(s.annotations.undo_depth(), depth + 1);
+        assert_eq!(s.tool, Tool::Trace, "tool stays armed");
+        assert_eq!(s.trace.next_color, palette::MARKER_YELLOW);
+        match &s.annotations.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => {
+                assert!(approx(points[0], [10.0, 10.0]));
+                assert!(approx(points[1], [40.0, 40.0]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Continue: hover the end endpoint, click adopts, finish extends in place.
+        s.update_trace_hover(Some([40.0, 40.0]), 5.0);
+        assert!(s.trace_hover.is_some());
+        let hit = s.trace_hover.clone().unwrap();
+        assert_eq!(
+            s.trace_click_path(hit.endpoint, 4.0, dims, false, false),
+            TraceClickOutcome::Continued(id)
+        );
+        assert_eq!(s.trace_click_path([50.0, 60.0], 4.0, dims, false, false), TraceClickOutcome::Added);
+        let depth2 = s.annotations.undo_depth();
+        let id2 = s.finish_trace_path().expect("continued");
+        assert_eq!(id, id2, "same id");
+        assert_eq!(s.annotations.undo_depth(), depth2 + 1, "one undo");
+        assert_eq!(s.annotations.annotation_count(), 1);
+        assert_eq!(s.trace.next_color, palette::MARKER_YELLOW, "continue keeps palette");
+        match &s.annotations.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => assert_eq!(points.len(), 3),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Alt-click at an endpoint starts a new path instead.
+        let sel = s.selected_annotation;
+        s.update_trace_hover(Some([55.0, 55.0]), 5.0);
+        assert_eq!(
+            s.trace_click_path([55.0, 55.0], 4.0, dims, false, true),
+            TraceClickOutcome::Started
+        );
+        assert_eq!(s.selected_annotation, sel);
+
+        // Esc discards the open path and stays armed; second Esc returns to Select.
+        assert!(s.escape());
+        assert_eq!(s.tool, Tool::Trace);
+        assert_eq!(s.pending, CanvasPending::None);
+        assert!(s.escape());
+        assert_eq!(s.tool, Tool::Select);
+
+        // Delete/Backspace while open pops the open path, never the selection.
+        s.set_tool(Tool::Trace);
+        s.select_annotation(id);
+        s.trace_click_path([10.0, 10.0], 4.0, dims, false, false);
+        assert!(s.delete_selected());
+        assert!(s.annotations.annotation(id).is_some(), "selection untouched");
+        assert!(s.pending == CanvasPending::None || s.trace_path_open());
+        // Swatch popover closes first on Esc.
+        s.trace.swatch_open = true;
+        s.trace_click_path([10.0, 10.0], 4.0, dims, false, false);
+        assert!(s.escape());
+        assert!(!s.trace.swatch_open);
+        assert!(s.trace_path_open());
     }
 }

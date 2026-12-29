@@ -24,12 +24,14 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
-use om_annotate::{palette, AnnotationDocument};
+use om_annotate::{palette, AnnotationDocument, DEFAULT_INK};
 use serde::{Deserialize, Serialize};
 
 use crate::library::{boards_dir_in, BoardSideView};
 use crate::marking::{
-    default_callout_offset, hit_annotation, simplify_trace, CanvasPending, TextEntry, Tool,
+    default_callout_offset, finish_trace, hit_annotation, trace_click, trace_endpoint_at,
+    trace_hud_color, undo_trace_point, CanvasPending, TextEntry, Tool, TraceClickOutcome,
+    TraceEndpointHit, TraceFinish, TraceUiState,
 };
 
 /// Version written into board markup sidecars.
@@ -366,6 +368,10 @@ pub struct StillMarkup {
     pub edit_for: Option<u64>,
     pub edit_text: String,
     pub edit_badge: String,
+    /// Trace tool options (snap mode, next color, swatch popover).
+    pub trace: TraceUiState,
+    /// Endpoint hover for Continue (Idle Trace tool).
+    pub trace_hover: Option<TraceEndpointHit>,
 }
 
 impl Default for StillMarkup {
@@ -392,6 +398,8 @@ impl StillMarkup {
             edit_for: None,
             edit_text: String::new(),
             edit_badge: String::new(),
+            trace: TraceUiState::default(),
+            trace_hover: None,
         }
     }
 
@@ -406,22 +414,39 @@ impl StillMarkup {
 
     // ------------------------------------------------------------------ tools
 
-    /// Switch tools, committing any open inline label first.
+    /// Switch tools, committing any open inline label first. Pressing the same
+    /// tool again is a no-op (an open Trace path stays open); switching away
+    /// from Trace cancels an open path.
     pub fn set_tool(&mut self, tool: Tool) {
         if self.tool == tool
             && self.text_entry.is_none()
-            && matches!(self.pending, CanvasPending::None)
+            && matches!(self.pending, CanvasPending::None | CanvasPending::PathOpen { .. })
         {
             return;
         }
         self.commit_text_entry();
         self.tool = tool;
         self.pending = CanvasPending::None;
+        self.trace_hover = None;
+        if tool != Tool::Trace {
+            self.trace.swatch_open = false;
+        }
     }
 
-    /// Esc: commit an open label / cancel a pending gesture / return to Select,
-    /// then deselect. Returns `true` when something was cancelled.
+    /// Esc: close the swatch popover first, then discard an open Trace path
+    /// (staying armed); otherwise commit an open label / cancel a pending
+    /// gesture / return to Select, then deselect. Returns `true` when
+    /// something was cancelled.
     pub fn escape(&mut self) -> bool {
+        if self.trace.swatch_open {
+            self.trace.swatch_open = false;
+            return true;
+        }
+        if self.matches_open_trace() {
+            self.pending = CanvasPending::None;
+            self.trace_hover = None;
+            return true;
+        }
         if self.text_entry.is_some() {
             self.commit_text_entry();
             self.pending = CanvasPending::None;
@@ -521,8 +546,13 @@ impl StillMarkup {
         }
     }
 
-    /// Delete the selected annotation with undo support.
+    /// Delete the selected annotation with undo support. While a Trace path is
+    /// open, Delete/Backspace pops its last vertex instead and never deletes a
+    /// prior selection.
     pub fn delete_selected(&mut self) -> bool {
+        if self.matches_open_trace() {
+            return self.undo_trace_point();
+        }
         let Some(id) = self.selected.take() else {
             return false;
         };
@@ -537,6 +567,11 @@ impl StillMarkup {
     }
 
     pub fn undo(&mut self) -> bool {
+        // While a Trace path is open, undo pops its last vertex and leaves
+        // committed document history untouched.
+        if self.matches_open_trace() {
+            return self.undo_trace_point();
+        }
         self.text_entry = None;
         if self.doc.undo() {
             self.validate_selection();
@@ -548,6 +583,10 @@ impl StillMarkup {
     }
 
     pub fn redo(&mut self) -> bool {
+        // Redo is ignored while a Trace path is open.
+        if self.matches_open_trace() {
+            return false;
+        }
         self.text_entry = None;
         if self.doc.redo() {
             self.validate_selection();
@@ -653,7 +692,6 @@ impl StillMarkup {
                 start: p,
                 current: p,
             },
-            Tool::Trace => CanvasPending::DragTrace { points: vec![p] },
             _ => CanvasPending::None,
         };
     }
@@ -661,9 +699,7 @@ impl StillMarkup {
     pub fn pending_is_drag(&self) -> bool {
         matches!(
             self.pending,
-            CanvasPending::DragRect { .. }
-                | CanvasPending::DragArrow { .. }
-                | CanvasPending::DragTrace { .. }
+            CanvasPending::DragRect { .. } | CanvasPending::DragArrow { .. }
         )
     }
 
@@ -671,19 +707,6 @@ impl StillMarkup {
         match &mut self.pending {
             CanvasPending::DragRect { current, .. } | CanvasPending::DragArrow { current, .. } => {
                 *current = p;
-            }
-            CanvasPending::DragTrace { points } => {
-                let far_enough = points
-                    .last()
-                    .map(|last| {
-                        let dx = p[0] - last[0];
-                        let dy = p[1] - last[1];
-                        (dx * dx + dy * dy).sqrt() >= 2.0
-                    })
-                    .unwrap_or(true);
-                if points.len() < 4000 && far_enough {
-                    points.push(p);
-                }
             }
             _ => {}
         }
@@ -721,23 +744,193 @@ impl StillMarkup {
                     false
                 }
             }
-            CanvasPending::DragTrace { points } => {
-                let simplified = simplify_trace(&points, 3.0, 500);
-                if simplified.len() >= 2 {
-                    let id = self.doc.add_trace(simplified);
-                    self.selected = Some(id);
-                    self.edit_for = None;
-                    true
-                } else {
-                    false
-                }
-            }
             _ => false,
         };
         if added {
             self.touch();
         }
         added
+    }
+
+    // ------------------------------------------------------------------ trace
+
+    /// True while a Trace path is open (click-to-click in progress).
+    pub fn trace_path_open(&self) -> bool {
+        self.matches_open_trace()
+    }
+
+    fn matches_open_trace(&self) -> bool {
+        matches!(self.pending, CanvasPending::PathOpen { .. })
+    }
+
+    /// Re-initialize `next_color` from the active layer's ink when the active
+    /// layer or its ink changed.
+    pub fn sync_trace_layer(&mut self) {
+        let (layer_id, ink) = self.active_layer_ink();
+        self.trace.sync_layer(layer_id, ink);
+    }
+
+    fn active_layer_ink(&self) -> (Option<u64>, [u8; 3]) {
+        match self
+            .doc
+            .active_layer_id
+            .and_then(|id| self.doc.layer(id))
+        {
+            Some(l) => (Some(l.id), l.color),
+            None => (None, DEFAULT_INK),
+        }
+    }
+
+    /// Remember the current active layer without resetting `next_color`
+    /// (after adding a trace auto-created the first layer).
+    fn adopt_trace_layer_source(&mut self) {
+        let (layer_id, ink) = self.active_layer_ink();
+        self.trace.adopt_layer_source(layer_id, ink);
+    }
+
+    /// Colour shown in the Trace HUD swatch: open path colour, else next_color.
+    pub fn trace_hud_color(&self) -> [u8; 3] {
+        trace_hud_color(&self.pending, self.trace.next_color)
+    }
+
+    /// Recompute the Continue hover (Idle Trace tool) from an image point.
+    pub fn update_trace_hover(&mut self, p_img: Option<[f32; 2]>, tol_img: f32) {
+        if self.tool == Tool::Trace {
+            self.sync_trace_layer();
+        }
+        self.trace_hover = if self.tool == Tool::Trace
+            && !self.matches_open_trace()
+            && self.text_entry.is_none()
+        {
+            p_img.and_then(|p| trace_endpoint_at(&self.doc, p, tol_img))
+        } else {
+            None
+        };
+    }
+
+    /// Route a Trace click at clamped full-image point `p`.
+    pub fn trace_click_path(
+        &mut self,
+        p: [f32; 2],
+        min_len: f32,
+        dims: [u32; 2],
+        shift: bool,
+        alt: bool,
+    ) -> TraceClickOutcome {
+        if !self.matches_open_trace() {
+            self.sync_trace_layer();
+        }
+        let hover = self.trace_hover.clone();
+        let mut next_color = self.trace.next_color;
+        let outcome = trace_click(
+            &mut self.pending,
+            &mut next_color,
+            p,
+            min_len,
+            self.trace.snap,
+            shift,
+            dims,
+            hover.as_ref(),
+            alt,
+        );
+        self.trace.next_color = next_color;
+        if outcome != TraceClickOutcome::Ignored {
+            self.trace_hover = None;
+        }
+        outcome
+    }
+
+    /// Finish the open Trace path (Enter / double-click / HUD). New paths are
+    /// added with their own colour and advance `next_color`; continued traces
+    /// are extended in place (same id, one undo). Returns the annotation id.
+    pub fn finish_trace_path(&mut self) -> Option<u64> {
+        let mut next_color = self.trace.next_color;
+        let finish = finish_trace(&mut self.pending, &mut next_color);
+        self.trace.next_color = next_color;
+        self.trace_hover = None;
+        match finish {
+            TraceFinish::None => None,
+            TraceFinish::New { points, color } => {
+                let id = self.doc.add_trace_with_color(points, color);
+                self.selected = Some(id);
+                self.edit_for = None;
+                self.adopt_trace_layer_source();
+                self.touch();
+                Some(id)
+            }
+            TraceFinish::Extend { id, points, .. } => {
+                if self.doc.update_trace_points(id, points) {
+                    self.touch();
+                }
+                if self.doc.annotation(id).is_some() {
+                    self.selected = Some(id);
+                    self.edit_for = None;
+                    Some(id)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Remove the last vertex of the open path (cancel when only the start
+    /// remains). Returns `false` when no path is open.
+    pub fn undo_trace_point(&mut self) -> bool {
+        let done = undo_trace_point(&mut self.pending);
+        self.trace_hover = None;
+        done
+    }
+
+    /// Pick a colour from the Trace HUD swatch popover. Recolours only the
+    /// continued trace (leaving `next_color` untouched) while continuing;
+    /// otherwise sets the open/new path colour (survives cancel).
+    pub fn pick_trace_color(&mut self, color: [u8; 3]) -> bool {
+        self.trace.swatch_open = false;
+        let mut continued_id: Option<u64> = None;
+        if let CanvasPending::PathOpen {
+            color: open_color,
+            continue_id,
+            ..
+        } = &mut self.pending
+        {
+            *open_color = color;
+            match *continue_id {
+                Some(id) => continued_id = Some(id),
+                None => self.trace.next_color = color,
+            }
+        } else {
+            self.trace.next_color = color;
+        }
+        if let Some(id) = continued_id {
+            let changed = self
+                .doc
+                .annotation(id)
+                .map(|a| a.color != color)
+                .unwrap_or(false);
+            if changed && self.doc.update_annotation_style(id, Some(color), None) {
+                self.touch();
+            }
+        }
+        true
+    }
+
+    /// Recolour the selected trace (selected-editor swatches): one undo step.
+    pub fn recolor_selected(&mut self, color: [u8; 3]) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let Some(ann) = self.doc.annotation(id) else {
+            return false;
+        };
+        if ann.color == color {
+            return false;
+        }
+        if self.doc.update_annotation_style(id, Some(color), None) {
+            self.touch();
+            true
+        } else {
+            false
+        }
     }
 
     // ---------------------------------------------------------- selected editing
@@ -1260,7 +1453,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_highlight_arrow_trace_simplify() {
+    fn drag_highlight_arrow_and_tiny_drags() {
         let mut m = StillMarkup::new();
         // Highlight rect.
         m.set_tool(Tool::Highlight);
@@ -1272,35 +1465,253 @@ mod tests {
         m.begin_drag([10.0, 10.0]);
         m.drag_to([50.0, 10.0]);
         assert!(m.finish_drag(0.5));
-        // Trace with dense points is simplified.
-        m.set_tool(Tool::Trace);
-        m.begin_drag([0.0, 0.0]);
-        for i in 1..80 {
-            m.drag_to([i as f32 * 1.0, 0.0]);
-        }
-        assert!(m.finish_drag(0.5));
-        let trace = m
-            .doc
-            .visible_annotations()
-            .filter(|a| matches!(a.kind, AnnotationKind::Trace { .. }))
-            .last()
-            .cloned()
-            .expect("trace added");
-        match &trace.kind {
-            AnnotationKind::Trace { points } => {
-                assert!(points.len() >= 2);
-                assert!(points.len() < 80, "trace simplified: {} points", points.len());
-                assert_eq!(points[0], [0.0, 0.0]);
-                assert_eq!(*points.last().unwrap(), [78.0, 0.0]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
         // Tiny drags are ignored.
         m.set_tool(Tool::Arrow);
         m.begin_drag([0.0, 0.0]);
         m.drag_to([0.1, 0.0]);
         assert!(!m.finish_drag(0.5));
-        assert_eq!(m.annotation_count(), 3);
+        assert_eq!(m.annotation_count(), 2);
+        // Trace is no longer drag-to-draw.
+        m.set_tool(Tool::Trace);
+        m.begin_drag([0.0, 0.0]);
+        m.drag_to([50.0, 0.0]);
+        assert!(!m.finish_drag(0.5));
+        assert_eq!(m.annotation_count(), 2);
+    }
+
+    // ------------------------------------------------------------ trace tests
+
+    fn approx(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 0.05 && (a[1] - b[1]).abs() < 0.05
+    }
+
+    #[test]
+    fn trace_click_finish_straight_snapped_and_color_cycle() {
+        let mut m = StillMarkup::new();
+        m.set_tool(Tool::Trace);
+        let dims = [1000, 1000];
+        m.sync_trace_layer();
+        assert_eq!(m.trace.next_color, palette::SILKSCREEN);
+        // Three clicks: start, 45° leg, horizontal leg.
+        assert_eq!(m.trace_click_path([100.0, 100.0], 5.0, dims, false, false), TraceClickOutcome::Started);
+        assert_eq!(m.trace_click_path([200.0, 220.0], 5.0, dims, false, false), TraceClickOutcome::Added);
+        // Short click ignored.
+        assert_eq!(m.trace_click_path([212.0, 211.0], 5.0, dims, false, false), TraceClickOutcome::Ignored);
+        assert_eq!(m.trace_click_path([300.0, 220.0], 5.0, dims, false, false), TraceClickOutcome::Added);
+        let id = m.finish_trace_path().expect("committed");
+        assert_eq!(m.selected, Some(id));
+        assert_eq!(m.tool, Tool::Trace, "stays armed");
+        assert!(m.dirty);
+        match &m.doc.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => {
+                assert_eq!(points.len(), 3);
+                assert!(approx(points[0], [100.0, 100.0]));
+                // Pointer (200,220) snaps to the 45° ray at (210,210), then
+                // horizontal from there to (300,210).
+                assert!(approx(points[1], [210.0, 210.0]));
+                assert!(approx(points[2], [300.0, 210.0]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::SILKSCREEN);
+        assert_eq!(m.trace.next_color, palette::MARKER_YELLOW);
+        // Second path gets the next palette colour; the layer ink is untouched.
+        let layer = m.doc.active_layer_id.unwrap();
+        let layer_ink = m.doc.layer(layer).unwrap().color;
+        m.trace_click_path([10.0, 10.0], 5.0, dims, false, false);
+        m.trace_click_path([60.0, 10.0], 5.0, dims, false, false);
+        let id2 = m.finish_trace_path().expect("second");
+        assert_eq!(m.doc.annotation(id2).unwrap().color, palette::MARKER_YELLOW);
+        assert_eq!(m.trace.next_color, palette::CORAL);
+        assert_eq!(m.doc.layer(layer).unwrap().color, layer_ink);
+        // Free override (Shift) follows the pointer.
+        m.trace_click_path([0.0, 0.0], 5.0, dims, false, false);
+        m.trace_click_path([33.0, 77.0], 5.0, dims, true, false);
+        let id3 = m.finish_trace_path().expect("free");
+        match &m.doc.annotation(id3).unwrap().kind {
+            AnnotationKind::Trace { points } => assert!(approx(points[1], [33.0, 77.0])),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(m.doc.annotation(id3).unwrap().color, palette::CORAL);
+    }
+
+    #[test]
+    fn trace_continue_extends_in_place_same_id_one_undo() {
+        let mut m = StillMarkup::new();
+        m.set_tool(Tool::Trace);
+        let dims = [1000, 1000];
+        m.sync_trace_layer();
+        m.trace_click_path([100.0, 100.0], 5.0, dims, false, false);
+        m.trace_click_path([200.0, 100.0], 5.0, dims, false, false);
+        let id = m.finish_trace_path().unwrap();
+        let color = m.doc.annotation(id).unwrap().color;
+        let next_after_new = m.trace.next_color;
+        let depth = m.doc.undo_depth();
+
+        // Hover the end endpoint and continue.
+        m.update_trace_hover(Some([200.0, 100.0]), 8.0);
+        let hit = m.trace_hover.clone().expect("continue hover");
+        assert_eq!(hit.id, id);
+        assert_eq!(m.trace_click_path(hit.endpoint, 5.0, dims, false, false), TraceClickOutcome::Continued(id));
+        assert_eq!(m.trace_click_path([200.0, 160.0], 5.0, dims, false, false), TraceClickOutcome::Added);
+        let id2 = m.finish_trace_path().unwrap();
+        assert_eq!(id, id2, "same annotation id");
+        assert_eq!(m.doc.annotation_count(), 1);
+        assert_eq!(m.doc.undo_depth(), depth + 1, "one undo");
+        assert_eq!(m.doc.annotation(id).unwrap().color, color, "keeps color");
+        assert_eq!(m.trace.next_color, next_after_new, "palette not advanced");
+        match &m.doc.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => {
+                assert_eq!(points.len(), 3);
+                assert!(approx(points[2], [200.0, 160.0]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // One undo restores the original 2-point trace.
+        assert!(m.undo());
+        match &m.doc.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => assert_eq!(points.len(), 2),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Continuing from the FIRST endpoint reverses/handles the start side.
+        m.update_trace_hover(Some([100.0, 100.0]), 8.0);
+        let hit = m.trace_hover.clone().expect("continue hover");
+        assert_eq!(hit.id, id);
+        assert_eq!(hit.endpoint_index, 0);
+        assert_eq!(m.trace_click_path(hit.endpoint, 5.0, dims, false, false), TraceClickOutcome::Continued(id));
+        m.trace_click_path([100.0, 40.0], 5.0, dims, false, false);
+        let id3 = m.finish_trace_path().unwrap();
+        assert_eq!(id, id3);
+        match &m.doc.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => {
+                assert_eq!(points.len(), 3);
+                assert!(approx(points[0], [200.0, 100.0]));
+                assert!(approx(points[2], [100.0, 40.0]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trace_manual_color_pick_survives_cancel_and_continue_recolor_is_one_undo() {
+        let mut m = StillMarkup::new();
+        m.set_tool(Tool::Trace);
+        let dims = [1000, 1000];
+        m.sync_trace_layer();
+        // Start a new path, manually pick coral, cancel: coral survives, no consume.
+        m.trace_click_path([10.0, 10.0], 5.0, dims, false, false);
+        m.trace_click_path([60.0, 10.0], 5.0, dims, false, false);
+        m.pick_trace_color(palette::CORAL);
+        assert!(!m.trace.swatch_open);
+        let hud = m.trace_hud_color();
+        assert_eq!(hud, palette::CORAL);
+        assert_eq!(m.trace.next_color, palette::CORAL);
+        assert!(m.escape());
+        assert_eq!(m.tool, Tool::Trace);
+        assert_eq!(m.pending, CanvasPending::None);
+        assert_eq!(m.trace.next_color, palette::CORAL, "cancel keeps manual pick");
+        assert_eq!(m.annotation_count(), 0);
+
+        // Finish a new path with the manual colour: next_color advances from it.
+        m.trace_click_path([10.0, 10.0], 5.0, dims, false, false);
+        m.trace_click_path([60.0, 10.0], 5.0, dims, false, false);
+        let id = m.finish_trace_path().unwrap();
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::CORAL);
+        assert_eq!(m.trace.next_color, palette::SKY);
+        // Layer ink changed -> next_color re-initializes.
+        let layer = m.doc.active_layer_id.unwrap();
+        m.set_layer_locked(layer, false);
+        m.doc.set_layer_color(layer, palette::MINT);
+        m.sync_trace_layer();
+        assert_eq!(m.trace.next_color, palette::MINT);
+
+        // Continue the trace and pick a colour: recolors only that trace in
+        // place (one undo), leaves next_color untouched.
+        m.update_trace_hover(Some([60.0, 10.0]), 8.0);
+        let hit = m.trace_hover.clone().unwrap();
+        m.trace_click_path(hit.endpoint, 5.0, dims, false, false);
+        let depth = m.doc.undo_depth();
+        let before_next = m.trace.next_color;
+        m.pick_trace_color(palette::MAGENTA);
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::MAGENTA);
+        assert_eq!(m.doc.undo_depth(), depth + 1, "one undo per pick");
+        assert_eq!(m.trace.next_color, before_next, "continue keeps next_color");
+        assert_eq!(m.trace_hud_color(), palette::MAGENTA);
+    }
+
+    #[test]
+    fn trace_recolor_via_selected_editor_is_single_undo_and_persists() {
+        let mut tmp = TempDir::new("trace_persist");
+        let img = tmp.path.join("board.png");
+        write_dummy_png(&img);
+        let mut m = StillMarkup::new();
+        m.set_tool(Tool::Trace);
+        let dims = [1000, 1000];
+        m.sync_trace_layer();
+        m.trace_click_path([10.0, 10.0], 5.0, dims, false, false);
+        m.trace_click_path([110.0, 10.0], 5.0, dims, false, false);
+        let id = m.finish_trace_path().unwrap();
+        m.set_tool(Tool::Select);
+        m.select(id);
+        let depth = m.doc.undo_depth();
+        // Selecting a swatch recolors in place with one undo.
+        assert!(m.recolor_selected(palette::SKY));
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::SKY);
+        assert_eq!(m.doc.undo_depth(), depth + 1);
+        // Same colour is a no-op (no undo).
+        assert!(!m.recolor_selected(palette::SKY));
+        assert_eq!(m.doc.undo_depth(), depth + 1);
+        assert!(m.undo());
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::SILKSCREEN);
+        assert!(m.redo());
+        // Persistence roundtrip keeps points and colors.
+        save_image_markup(&img, &m).unwrap();
+        let loaded = load_image_markup(&img);
+        let ann = loaded.doc.annotation(id).expect("trace reloaded");
+        assert_eq!(ann.color, palette::SKY);
+        match &ann.kind {
+            AnnotationKind::Trace { points } => {
+                assert!(approx(points[0], [10.0, 10.0]));
+                assert!(approx(points[1], [110.0, 10.0]));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trace_undo_redo_while_open_pops_vertex_and_ignores_redo() {
+        let mut m = StillMarkup::new();
+        // Commit a pin first so there is document history.
+        m.set_tool(Tool::Pin);
+        let pin = m.add_pin_at([5.0, 5.0]);
+        m.select(pin);
+        let depth = m.doc.undo_depth();
+        m.set_tool(Tool::Trace);
+        let dims = [1000, 1000];
+        m.trace_click_path([10.0, 10.0], 5.0, dims, false, false);
+        m.trace_click_path([60.0, 10.0], 5.0, dims, false, false);
+        m.trace_click_path([110.0, 10.0], 5.0, dims, false, false);
+        // Cmd-Z while open pops a vertex, doesn't touch document history.
+        assert!(m.undo());
+        assert_eq!(m.doc.undo_depth(), depth);
+        assert!(m.doc.annotation(pin).is_some());
+        assert!(matches!(&m.pending, CanvasPending::PathOpen { points, .. } if points.len() == 2));
+        // Redo ignored while open.
+        assert!(!m.redo());
+        assert!(matches!(&m.pending, CanvasPending::PathOpen { points, .. } if points.len() == 2));
+        // Delete/Backspace while open pops vertices, never the selected pin.
+        m.select(pin);
+        assert!(m.delete_selected());
+        assert!(m.doc.annotation(pin).is_some());
+        assert!(matches!(&m.pending, CanvasPending::PathOpen { points, .. } if points.len() == 1));
+        assert!(m.delete_selected());
+        assert_eq!(m.pending, CanvasPending::None, "removing the start cancels");
+        assert_eq!(m.tool, Tool::Trace, "still armed");
+        assert!(m.doc.annotation(pin).is_some());
+        // Once closed, undo works on document history again.
+        assert!(m.undo());
+        assert!(m.doc.annotation(pin).is_none());
     }
 
     #[test]
