@@ -27,6 +27,9 @@ searchable library of everything you captured.
 - **Orientation** — rotate 0°/90°/180°/270°, mirror H/V; applies to live view, snapshots, metrics and
   recording, and re-anchors existing annotations and measurements.
 - **Presets** — Solder, Inspect PCB, Read IC marking, Photograph board, Reverse-engineer.
+- **Pop-out camera window** — the top-bar pop-out button opens a second native presentation window
+  (`OpenMicro — Camera`) mirroring the live/frozen camera view, with every overlay, marking, trace and
+  tool editable from either window. Zoom/pan/fit are independent per window; `F11` toggles fullscreen.
 - Freeze, zoom-to-cursor, pan, 1:1 pixel view, fit, live histogram, keyboard-first workflow.
 
 ### Capture & recording
@@ -38,7 +41,12 @@ searchable library of everything you captured.
 
 ### Marking & measuring
 - **Marking tools** — numbered callouts (`N`), text (`T`), highlight boxes (`B`), arrows (`A`), pins (`P`),
-  path traces (`G`), select/delete (`V`, Del), layers, undo/redo, CSV marking log.
+  path traces (`G`), auto trace (`D`), select/delete (`V`, Del), layers, undo/redo, CSV marking log.
+- **Auto trace detection (`D`)** — on a frozen live frame (also in the pop-out window) or any Library
+  still image / board view, click a copper trace and the detector follows it (colour/contrast mask →
+  skeleton → straight-line fit) and paints a clean straight-segment path with crisp corners. Each
+  detected trace cycles its own ink colour and behaves like any trace (select, recolor, layers, undo,
+  CSV, sidecar save). Freeze live with `Space` first.
 - **PCB path tracing (`G`)** — click-to-click straight segments snapped to **45°** by default
   (`Q` cycles 45° / 90° / Free; hold **Shift** for a free angle), live angle + length readout.
   Each new path cycles a **different ink color** (six-swatch picker; recolor selected paths).
@@ -72,7 +80,7 @@ searchable library of everything you captured.
   **Settings**, gear button / `⌘,` · `Ctrl+,`).
 - **Board viewer** — Front / Back / Aligned, zoom & pan, alignment info, re-open *Align sides…*.
 - **Image viewer**, **new board from two existing images**, replace a board side image.
-- **Marking on still images & boards** — the same callout / text / highlight / arrow / pin / path-trace tools,
+- **Marking on still images & boards** — the same callout / text / highlight / arrow / pin / path-trace / auto-trace tools,
   layers, undo/redo, selected-object editing and CSV log work on opened pictures and on each board
   view (Front / Back / Aligned); annotations are saved automatically as sidecar JSON files.
 - Background thumbnail loading, filters, instant refresh when captures/boards are saved.
@@ -184,8 +192,9 @@ cargo build --release -p openmicro
 | `V` | Select tool | `N` | Callout (numbered) |
 | `T` | Text | `B` | Highlight box |
 | `A` | Arrow | `P` | Pin |
-| `G` | Path trace (click points, `Q` cycles 45°/90°/Free) | `M` | Quick Caliper |
-| `K` | Pin / unpin caliper | `C` | Calibration window |
+| `G` | Path trace (click points, `Q` cycles 45°/90°/Free) | `D` | Auto trace (still image) |
+| `M` | Quick Caliper | `K` | Pin / unpin caliper |
+| `C` | Calibration window | `F11` | Popout fullscreen (in popout) |
 | `Delete` / `Backspace` | Delete selection | `Esc` | Cancel / close / back |
 | `⌘/Ctrl + Z` | Undo | `⇧⌘/Ctrl + Z` | Redo |
 | `Tab` | Hide / show chrome | `⌘/Ctrl + ,` | Settings |
