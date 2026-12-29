@@ -212,6 +212,10 @@ pub struct OpenMicroApp {
     /// Previous frame's `two_sided.open` (detect the window closing).
     pub two_sided_was_open: bool,
 
+    // Focus stacking (EDF): state + cached egui textures
+    pub focus_stack: crate::focus_stack::FocusStackState,
+    pub focus_stack_ui: crate::focus_stack_ui::FocusStackUi,
+
     // Settings (persisted JSON; library folder)
     pub settings: crate::settings::Settings,
     pub settings_path: PathBuf,
@@ -271,6 +275,8 @@ impl OpenMicroApp {
             library_ui: crate::library_ui::LibraryUi::default(),
             two_sided_library_synced_rev: 0,
             two_sided_was_open: false,
+            focus_stack: crate::focus_stack::FocusStackState::default(),
+            focus_stack_ui: crate::focus_stack_ui::FocusStackUi::default(),
             settings,
             settings_path,
             settings_ui: crate::settings_ui::SettingsUiState::default(),
@@ -347,6 +353,26 @@ impl OpenMicroApp {
         self.library.maybe_refresh();
         self.library.poll();
 
+        // 2a'. Focus stacking: drain the background stacking job (progress and
+        // completion toasts) even while the window is closed.
+        let fs_update = self.focus_stack.poll_processing();
+        if let Some(done) = fs_update.just_finished {
+            match done {
+                Ok((used, ms)) => self.toast(
+                    ToastKind::Success,
+                    format!("Focus stack ready · {used} frames · {:.2} s", ms as f64 / 1000.0),
+                    None,
+                ),
+                Err(msg) => {
+                    tracing::warn!("focus stacking failed: {msg}");
+                    self.toast(ToastKind::Error, "Focus stacking failed", Some(msg));
+                }
+            }
+        }
+        if fs_update.changed {
+            ctx.request_repaint();
+        }
+
         // 2b. Board Scan: auto-capture + throttled live overlap hint. Skipped
         // while the two-sided alignment window is in front.
         if self.board_scan.mode_active && !self.two_sided.open {
@@ -412,6 +438,9 @@ impl OpenMicroApp {
         if self.library.is_busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
+        if self.focus_stack.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
+        }
     }
 
     pub fn dock_visible(&self) -> bool {
@@ -455,6 +484,19 @@ impl OpenMicroApp {
         if ctx.egui_wants_keyboard_input() {
             // The user is typing in a text field / inline label; let it have the keys.
             return;
+        }
+        // Focus stacking window: Esc closes it (the job keeps running in the
+        // background if one is in flight; the completion toast still arrives).
+        if self.focus_stack.open
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.focus_stack.open = false;
+            return;
+        }
+        // F6: open the focus stacking window, or add the displayed frame when
+        // it is already open. Works from the Library and focus-mode layouts.
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F6)) {
+            self.focus_stack_f6();
         }
         // While the Library replaces the central canvas, marking / caliper
         // shortcuts are suppressed. Esc closes the pairing dialog or returns to
@@ -1162,6 +1204,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
         app.focus_only_ui(ui);
         app.ui_calibration_window(_ctx);
         app.ui_two_sided_window(_ctx);
+        app.ui_focus_stack_window(_ctx);
         app.ui_settings_window(_ctx);
         return;
     }
@@ -1188,6 +1231,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     app.ui_central(ui);
     app.ui_calibration_window(_ctx);
     app.ui_two_sided_window(_ctx);
+    app.ui_focus_stack_window(_ctx);
     app.ui_settings_window(_ctx);
 }
 

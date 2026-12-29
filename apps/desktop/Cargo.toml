@@ -20,6 +20,8 @@ om-stitch.workspace = true
 # `[workspace.dependencies]`; reference it by path so this crate can stay
 # inside its own lane without touching the root manifest.
 om-align = { path = "../../crates/om-align" }
+# Focus stacking / extended depth of field engine.
+om-edf.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
