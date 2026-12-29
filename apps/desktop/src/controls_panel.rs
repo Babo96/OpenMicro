@@ -347,6 +347,50 @@ impl OpenMicroApp {
         ui.add_space(2.0);
         self.ui_focus_helper(ui);
 
+        // ---- Focus stacking (EDF) ------------------------------------------
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            theme::section_label(ui, &p, "Focus stacking (EDF)");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let n = self.focus_stack.count();
+                if n > 0 {
+                    theme::chip(
+                        ui,
+                        &format!("{n} frame{}", if n == 1 { "" } else { "s" }),
+                        p.accent,
+                        p.accent_soft,
+                    );
+                }
+            });
+        });
+        ui.add_space(2.0);
+        theme::card(&p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(
+                    "Merge captures at different focus planes into one all-in-focus image.",
+                )
+                .size(11.0)
+                .color(p.text_faint),
+            );
+            ui.add_space(6.0);
+            if widgets::action_button(
+                ui,
+                &p,
+                Icon::Layers,
+                "Focus stack…",
+                Some("F6"),
+                self.focus_stack.open,
+                false,
+                true,
+                ui.available_width(),
+            )
+            .clicked()
+            {
+                self.focus_stack.open = true;
+            }
+        });
+
         // ---- Board Scan (tile stitching + two-sided alignment) -------------
         ui.add_space(12.0);
         theme::section_label(ui, &p, "Board Scan");
@@ -1631,6 +1675,7 @@ impl OpenMicroApp {
             ui.set_width(ui.available_width());
             for (key, action) in [
                 ("Space", "Freeze / unfreeze"),
+                ("F6", "Focus stacking: open / add live frame"),
                 ("F7", "Board Scan: capture tile (enters mode)"),
                 ("F8", "Snap PNG"),
                 ("F9", "Record / stop (MP4, HW-first)"),

@@ -13,6 +13,8 @@
 //! - [`calibration_ui`]: non-modal calibration window
 //! - [`board_scan`]: Board Scan tile-stitching + two-sided alignment state (UI-independent)
 //! - [`board_scan_ui`]: Board Scan panel and the two-sided alignment window
+//! - [`focus_stack`]: focus stacking (EDF) workflow state — frames, background job, PNG export
+//! - [`focus_stack_ui`]: Focus stacking window (capture/import, options, result + depth preview, Save As)
 //! - [`library`]: board manifests, library index, thumbnails and viewer state
 //! - [`library_ui`]: library panel, gallery, board / image viewers and pairing dialog
 //! - [`settings`]: persisted settings (library folder) under the OS config dir
@@ -28,6 +30,8 @@ mod camera_view;
 mod controls_panel;
 mod dock;
 mod focus_helper;
+mod focus_stack;
+mod focus_stack_ui;
 mod icons;
 mod library;
 mod library_ui;
