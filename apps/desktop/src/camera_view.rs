@@ -170,6 +170,16 @@ impl OpenMicroApp {
         if rect.width() < 8.0 || rect.height() < 8.0 {
             return;
         }
+        // Board Scan Preview mode: the central canvas shows the stitched scan
+        // with the live camera as a translucent ghost. With no tiles yet the
+        // normal live canvas is kept (plus a notice badge below).
+        if self.board_scan.mode_active
+            && self.board_scan.preview_mode
+            && self.board_scan.active().tile_count() > 0
+        {
+            self.ui_board_scan_preview_canvas(ui, rect);
+            return;
+        }
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         self.canvas.last_rect = rect;
 
@@ -372,12 +382,19 @@ impl OpenMicroApp {
         if self.board_scan.mode_active {
             let side = self.board_scan.active_side;
             let n = self.board_scan.tile_count(side);
-            let text = format!(
-                "BOARD SCAN · {} · {} tile{}",
-                side.label().to_uppercase(),
-                n,
-                if n == 1 { "" } else { "s" }
-            );
+            let text = if self.board_scan.preview_mode {
+                format!(
+                    "PREVIEW MODE · capture the first tile (F7) to show the scan · {}",
+                    side.label().to_uppercase()
+                )
+            } else {
+                format!(
+                    "BOARD SCAN · {} · {} tile{}",
+                    side.label().to_uppercase(),
+                    n,
+                    if n == 1 { "" } else { "s" }
+                )
+            };
             let w = painter
                 .layout_no_wrap(
                     text.clone(),
@@ -495,6 +512,310 @@ impl OpenMicroApp {
 
         // ---- Inline label editor for a fresh callout / text ----------------
         self.ui_text_entry(&ctx, tr, rect, target);
+    }
+
+    /// Board Scan Preview mode canvas: the stitched scan preview as the base
+    /// layer and the live camera as a translucent ghost, attached in place as
+    /// soon as a live feature match exists. No marking tools / calipers / HUD
+    /// are painted here. Works for the main canvas and the popout (the caller
+    /// swaps `self.canvas` and `self.ppp` for the popout).
+    fn ui_board_scan_preview_canvas(&mut self, ui: &mut Ui, rect: Rect) {
+        let p = self.palette();
+        let ctx = ui.ctx().clone();
+        let dp = Palette::dark();
+        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        self.canvas.last_rect = rect;
+
+        self.board_scan.ensure_preview();
+        let idx = self.board_scan.active_side.index();
+        let side_kind = self.board_scan.active_side;
+        let tile_count = self.board_scan.tile_count(side_kind);
+        let tex = self.scan_preview_texture(&ctx, idx);
+        let dims = tex.map(|(_, d)| d);
+
+        // ---- Fit handling (against the scan preview dimensions) -----------
+        if let Some(d) = dims {
+            if d != self.canvas.last_dims {
+                self.canvas.last_dims = d;
+                self.canvas.fit_requested = true;
+                self.canvas.pan = Vec2::ZERO;
+            }
+        }
+        let pad = 28.0;
+        let fit_zoom = dims
+            .map(|[w, h]| {
+                let aw = (rect.width() - pad * 2.0).max(32.0);
+                let ah = (rect.height() - pad * 2.0).max(32.0);
+                self.ppp * (aw / w.max(1) as f32).min(ah / h.max(1) as f32)
+            })
+            .unwrap_or(1.0);
+        self.canvas.fit_zoom = fit_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (self.canvas.fit_requested || self.canvas.fit_active) && dims.is_some() {
+            self.canvas.zoom = self.canvas.fit_zoom;
+            self.canvas.pan = Vec2::ZERO;
+            self.canvas.fit_requested = false;
+            self.canvas.fit_active = true;
+        }
+
+        // ---- Input: pan + zoom only (no tool interaction in preview mode) --
+        let zoom_rect = Rect::from_min_size(
+            pos2(rect.right() - 12.0 - 146.0, rect.top() + 12.0),
+            vec2(146.0, 30.0),
+        );
+        let pointer = ctx.input(|i| i.pointer.hover_pos());
+        let pointer_in = pointer.filter(|pos| rect.contains(*pos));
+        let dims_arr = dims.unwrap_or([1, 1]);
+        let grabbing =
+            response.dragged_by(PointerButton::Primary) || response.dragged_by(PointerButton::Middle);
+        let over_overlay = pointer_in.is_some_and(|pos| zoom_rect.expand(3.0).contains(pos));
+        if grabbing && dims.is_some() && !over_overlay {
+            let delta = response.drag_delta();
+            if delta != Vec2::ZERO {
+                self.canvas.pan += delta;
+                self.canvas.fit_requested = false;
+                self.canvas.fit_active = false;
+                self.clamp_pan_for_dims(rect, dims_arr);
+            }
+        }
+        if let Some(pos) = pointer_in.filter(|_| !over_overlay && dims.is_some()) {
+            let (scroll, zoom_delta) = ctx.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
+            let mut factor = zoom_delta;
+            if scroll.abs() > 0.01 {
+                factor *= (scroll * 0.0022).exp();
+            }
+            if (factor - 1.0).abs() > 1e-4 {
+                self.zoom_canvas_about_dims(factor, Some(pos), rect, dims_arr);
+            }
+        }
+        if response.double_clicked() && dims.is_some() {
+            self.canvas.fit_requested = true;
+        }
+        let _ = response.on_hover_cursor(if grabbing {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        });
+
+        let scale = self.point_scale();
+        let tr = ViewTransform::new(rect, self.canvas.pan, dims_arr, scale);
+        let img_rect = dims.map(|_| tr.img_rect);
+
+        // ---- Backplate + scan preview --------------------------------------
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, p.canvas);
+        paint_dot_grid(&painter, rect);
+
+        if let (Some((tex_id, _)), Some(ir)) = (tex, img_rect) {
+            painter.rect_filled(
+                ir.expand(1.0).translate(vec2(0.0, 3.0)),
+                0.0,
+                Color32::from_black_alpha(96),
+            );
+            painter.image(
+                tex_id,
+                ir,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            painter.rect_stroke(
+                ir,
+                0.0,
+                Stroke::new(1.0, Color32::from_white_alpha(28)),
+                StrokeKind::Outside,
+            );
+            paint_corner_marks(&painter, ir);
+        } else {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                "Scan preview unavailable — capture/reset side",
+                FontId::new(12.5, FontFamily::Proportional),
+                overlay::WARNING,
+            );
+        }
+
+        // ---- Ghost live layer ----------------------------------------------
+        let opacity = self
+            .board_scan
+            .preview_opacity
+            .clamp(crate::board_scan::PREVIEW_OPACITY_MIN, crate::board_scan::PREVIEW_OPACITY_MAX);
+        let live = self.session.displayed.clone();
+        let live_tex = live.as_ref().and_then(|f| {
+            let matches = self.session.tex_size == [f.width as usize, f.height as usize];
+            self.session.texture.as_ref().filter(|_| matches).map(|t| t.id())
+        });
+        let mut status = PreviewGhostStatus::NoFrame;
+        if let (Some(frame), Some(live_tex), Some(ir), Some(pv_dims)) =
+            (live.as_ref(), live_tex, img_rect, dims)
+        {
+            let live_dims = [frame.width, frame.height];
+            let match_now = self
+                .board_scan
+                .valid_preview_match()
+                .cloned();
+            if let Some(m) = match_now {
+                let (origin, full) = {
+                    let s = &self.board_scan.sides[idx].session;
+                    (s.canvas_origin(), s.canvas_size())
+                };
+                let fp = crate::board_scan::preview_match_footprint(
+                    &m.transform,
+                    live_dims,
+                    origin,
+                    full,
+                    pv_dims,
+                );
+                let pts: [Pos2; 4] = [
+                    tr.image_to_screen(fp[0]),
+                    tr.image_to_screen(fp[1]),
+                    tr.image_to_screen(fp[2]),
+                    tr.image_to_screen(fp[3]),
+                ];
+                let uv = [
+                    pos2(0.0, 0.0),
+                    pos2(1.0, 0.0),
+                    pos2(1.0, 1.0),
+                    pos2(0.0, 1.0),
+                ];
+                let tint = Color32::from_white_alpha((opacity * 255.0).round() as u8);
+                let mut mesh = egui::Mesh::with_texture(live_tex);
+                for i in 0..4 {
+                    mesh.vertices.push(egui::epaint::Vertex {
+                        pos: pts[i],
+                        uv: uv[i],
+                        color: tint,
+                    });
+                }
+                mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+                painter.add(egui::Shape::mesh(mesh));
+                // Thin outline around the attached live footprint (dark
+                // under-stroke + accent line so it reads over any image).
+                let line = [pts[0], pts[1], pts[2], pts[3], pts[0]];
+                for w in line.windows(2) {
+                    painter.line_segment(
+                        [w[0], w[1]],
+                        Stroke::new(3.2, Color32::from_black_alpha(110)),
+                    );
+                }
+                for w in line.windows(2) {
+                    painter.line_segment([w[0], w[1]], Stroke::new(1.6, ACCENT));
+                }
+                status = PreviewGhostStatus::Attached {
+                    inliers: m.inliers,
+                    confidence: m.confidence,
+                    phase: m.method == om_stitch::AlignmentMethod::PhaseCorrelation,
+                };
+            } else {
+                // Unaligned ghost: contained inside the scan image, centred,
+                // lower alpha + warning outline.
+                let s = (ir.width() / live_dims[0].max(1) as f32)
+                    .min(ir.height() / live_dims[1].max(1) as f32);
+                let size = vec2(
+                    live_dims[0] as f32 * s,
+                    live_dims[1] as f32 * s,
+                );
+                let ghost_rect = Rect::from_center_size(ir.center(), size);
+                let tint =
+                    Color32::from_white_alpha(((opacity * 0.65).clamp(0.0, 1.0) * 255.0).round() as u8);
+                let mut mesh = egui::Mesh::with_texture(live_tex);
+                mesh.add_rect_with_uv(
+                    ghost_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    tint,
+                );
+                painter.add(egui::Shape::mesh(mesh));
+                painter.rect_stroke(
+                    ghost_rect,
+                    0.0,
+                    Stroke::new(1.2, alpha(overlay::WARNING, 150)),
+                    StrokeKind::Inside,
+                );
+                status = PreviewGhostStatus::Searching;
+            }
+        }
+
+        // ---- Overlay badges (kept uncluttered) -----------------------------
+        let title = format!(
+            "PREVIEW · {} · {} tile{}",
+            side_kind.label().to_uppercase(),
+            tile_count,
+            if tile_count == 1 { "" } else { "s" }
+        );
+        let w = painter
+            .layout_no_wrap(
+                title.clone(),
+                FontId::new(11.5, FontFamily::Proportional),
+                ACCENT,
+            )
+            .size()
+            .x
+            + 17.0
+            + 22.0;
+        let cx = rect.left() + 14.0 + w * 0.5;
+        paint_badge(
+            &painter,
+            pos2(cx, rect.top() + 24.0),
+            &title,
+            ACCENT,
+            alpha(CHIP_BG, 238),
+            Some(alpha(ACCENT, 140)),
+            Some(Icon::Layers),
+            false,
+        );
+        if tile_count > 0 && self.time - self.board_capture_flash < 1.2 {
+            paint_badge(
+                &painter,
+                pos2(cx, rect.top() + 54.0),
+                &format!("Tile {tile_count} captured"),
+                overlay::SUCCESS,
+                alpha(CHIP_BG, 238),
+                Some(alpha(overlay::SUCCESS, 150)),
+                Some(Icon::Check),
+                false,
+            );
+        }
+
+        // Status chip lower-centre, clear of the zoom cluster and image edge.
+        let (status_text, status_fg) = match &status {
+            PreviewGhostStatus::Attached {
+                inliers,
+                confidence,
+                phase,
+            } => (
+                format!(
+                    "Live attached · {inliers} inliers · conf {confidence:.2}{}",
+                    if *phase { " · phase" } else { "" }
+                ),
+                overlay::SUCCESS,
+            ),
+            PreviewGhostStatus::Searching => (
+                "Live ghost · searching for features…".to_string(),
+                overlay::WARNING,
+            ),
+            PreviewGhostStatus::NoFrame => (
+                "Waiting for live frame…".to_string(),
+                overlay::WARNING,
+            ),
+        };
+        paint_badge(
+            &painter,
+            pos2(rect.center().x, rect.bottom() - 28.0),
+            &status_text,
+            status_fg,
+            alpha(CHIP_BG, 238),
+            Some(alpha(status_fg, 140)),
+            Some(match status {
+                PreviewGhostStatus::Attached { .. } => Icon::Check,
+                _ => Icon::Info,
+            }),
+            false,
+        );
+
+        // ---- Floating zoom cluster (top-right) ------------------------------
+        self.ui_zoom_cluster(ui, zoom_rect, &dp);
+        if dims.is_some() {
+            self.clamp_pan_for_dims(rect, dims_arr);
+        }
     }
 
     /// Compact focus meter HUD (Solder preset / focus mode): history bars,
@@ -1069,4 +1390,18 @@ fn paint_badge(
         fg,
     );
     rect
+}
+
+/// Status of the live ghost layer on the Board Scan preview canvas.
+enum PreviewGhostStatus {
+    /// No live frame / texture available yet.
+    NoFrame,
+    /// Live frame shown, no feature match yet.
+    Searching,
+    /// Live frame attached at the matched transform.
+    Attached {
+        inliers: usize,
+        confidence: f32,
+        phase: bool,
+    },
 }

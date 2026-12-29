@@ -13,10 +13,10 @@ use om_align::AlignMethod;
 
 use crate::app::{OpenMicroApp, Preset, RailTab, Workspace};
 use crate::board_scan::{
-    align_request_label, boards_dir, downscale_rgba, is_pick_click, method_label,
+    align_request_label, boards_dir, capture_report, downscale_rgba, is_pick_click, method_label,
     pane_image_to_screen, pane_pan_by, pane_screen_to_image, pane_snap_tolerance_img,
     pane_transform, pane_zoom_about, utc_slug, BoardSide, ManualPickState, PaneView, PreviewKey,
-    PANE_CLICK_SLOP_PX, PANE_TEXTURE_MAX_DIM,
+    PANE_CLICK_SLOP_PX, PANE_TEXTURE_MAX_DIM, PREVIEW_OPACITY_MAX, PREVIEW_OPACITY_MIN,
 };
 use crate::icons::Icon;
 use crate::theme::{self, alpha, overlay, Palette};
@@ -34,6 +34,9 @@ struct TexSlot {
 #[derive(Default)]
 pub struct BoardScanUi {
     panel: Option<TexSlot>,
+    /// Cached texture of the active side's scan preview for the central
+    /// Preview-mode canvas (separate from the small panel thumbnail).
+    scan_preview: Option<TexSlot>,
     two: Option<(PreviewKey, TextureHandle)>,
     front_pane: Option<TexSlot>,
     back_pane: Option<TexSlot>,
@@ -277,29 +280,8 @@ impl OpenMicroApp {
                 let side = self.board_scan.active_side;
                 let n = self.board_scan.tile_count(side);
                 self.board_capture_flash = self.time;
-                if p.index == 0 {
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{} side · first tile captured", side.label()),
-                        Some("Move the board ~30–50% and capture the next tile (F7).".into()),
-                    );
-                } else {
-                    let method = if p.method == om_stitch::AlignmentMethod::PhaseCorrelation {
-                        " · phase correlation"
-                    } else {
-                        ""
-                    };
-                    self.toast(
-                        ToastKind::Success,
-                        format!("{} side · tile {n} stitched", side.label()),
-                        Some(format!(
-                            "conf {:.2} · overlap {:.0}% · rot {:.1}°{method}",
-                            p.confidence,
-                            p.overlap_fraction * 100.0,
-                            p.rotation_deg
-                        )),
-                    );
-                }
+                let (title, detail) = capture_report(side, n, &p);
+                self.toast(ToastKind::Success, title, Some(detail));
             }
             Err(msg) => {
                 self.toast(ToastKind::Warning, "Tile not stitched", Some(msg));
@@ -646,6 +628,44 @@ impl OpenMicroApp {
     // Board Scan panel (left context panel, Capture tab)
     // -----------------------------------------------------------------------
 
+    /// Refit both canvases (main and popout) after the central canvas content
+    /// changes between the live frame and the Board Scan preview.
+    pub fn reset_canvas_for_board_mode(&mut self) {
+        for c in [&mut self.canvas, &mut self.popout_canvas] {
+            c.last_dims = [0, 0];
+            c.fit_requested = true;
+            c.pan = Vec2::ZERO;
+        }
+    }
+
+    /// Upload (or reuse) the active side's scan preview texture for the central
+    /// Preview-mode canvas. Returns the texture id and its dimensions.
+    pub(crate) fn scan_preview_texture(
+        &mut self,
+        ctx: &Context,
+        idx: usize,
+    ) -> Option<(egui::TextureId, [u32; 2])> {
+        let side = &self.board_scan.sides[idx];
+        let pv = side.preview.as_ref()?;
+        let key = ((idx as u64) << 56) | (side.preview_version & 0x00FF_FFFF_FFFF_FFFF);
+        let (w, h) = (pv.width, pv.height);
+        let current = self
+            .board_scan_ui
+            .scan_preview
+            .as_ref()
+            .is_some_and(|s| s.key == key && s.w == w && s.h == h);
+        if !current {
+            let image =
+                ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pv.rgba);
+            let tex = ctx.load_texture("om_board_scan_preview_canvas", image, TextureOptions::LINEAR);
+            self.board_scan_ui.scan_preview = Some(TexSlot { key, tex, w, h });
+        }
+        self.board_scan_ui
+            .scan_preview
+            .as_ref()
+            .map(|s| (s.tex.id(), [s.w, s.h]))
+    }
+
     fn sync_panel_texture(&mut self, ctx: &Context, idx: usize) {
         let side = &self.board_scan.sides[idx];
         let Some(pv) = &side.preview else {
@@ -724,35 +744,73 @@ impl OpenMicroApp {
         });
         ui.add_space(8.0);
 
-        // ---- Overlap hint --------------------------------------------------
+        // ---- Overlap hint / preview match status ---------------------------
         let tiles = self.board_scan.tile_count(self.board_scan.active_side);
-        match &self.board_scan.overlap_estimate {
-            Some(est) => {
-                let (fg, bg) = if est.ready {
-                    (p.success, alpha(p.success, 26))
-                } else {
-                    (p.warning, alpha(p.warning, 24))
-                };
+        if self.board_scan.preview_mode {
+            if tiles == 0 {
+                // Note is shown below the Preview-mode controls.
+            } else if let Some(m) = self.board_scan.valid_preview_match() {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 3.0, fg);
-                    theme::chip(ui, &est.hint, fg, bg).on_hover_text(format!(
-                        "Live phase correlation vs the last tile: shift ({:.0}, {:.0}) px, overlap {:.0}%, NCC {:.2}",
-                        est.shift_px[0],
-                        est.shift_px[1],
-                        est.overlap_fraction * 100.0,
-                        est.ncc
+                    ui.painter().circle_filled(r.center(), 3.0, p.success);
+                    theme::chip(
+                        ui,
+                        &format!("Live attached · {} inliers", m.inliers),
+                        p.success,
+                        alpha(p.success, 26),
+                    )
+                    .on_hover_text(format!(
+                        "Matched tile {} · conf {:.2} · overlap {:.0}% · {}",
+                        m.matched_with + 1,
+                        m.confidence,
+                        m.overlap_fraction * 100.0,
+                        m.method
                     ));
                 });
+            } else {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 3.0, p.warning);
+                    theme::chip(
+                        ui,
+                        "Live ghost · searching for match…",
+                        p.warning,
+                        alpha(p.warning, 24),
+                    )
+                    .on_hover_text(
+                        "Move/overlap the board so features match the scan. Capture still works (F7).",
+                    );
+                });
             }
-            None if tiles > 0 => {
-                ui.label(
-                    RichText::new("Move the board to overlap the previous tile (~30–50%).")
-                        .size(10.5)
-                        .color(p.text_faint),
-                );
+        } else {
+            match &self.board_scan.overlap_estimate {
+                Some(est) => {
+                    let (fg, bg) = if est.ready {
+                        (p.success, alpha(p.success, 26))
+                    } else {
+                        (p.warning, alpha(p.warning, 24))
+                    };
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                        ui.painter().circle_filled(r.center(), 3.0, fg);
+                        theme::chip(ui, &est.hint, fg, bg).on_hover_text(format!(
+                            "Live phase correlation vs the last tile: shift ({:.0}, {:.0}) px, overlap {:.0}%, NCC {:.2}",
+                            est.shift_px[0],
+                            est.shift_px[1],
+                            est.overlap_fraction * 100.0,
+                            est.ncc
+                        ));
+                    });
+                }
+                None if tiles > 0 => {
+                    ui.label(
+                        RichText::new("Move the board to overlap the previous tile (~30–50%).")
+                            .size(10.5)
+                            .color(p.text_faint),
+                    );
+                }
+                None => {}
             }
-            None => {}
         }
 
         // ---- Capture -------------------------------------------------------
@@ -791,6 +849,48 @@ impl OpenMicroApp {
         auto_resp.on_hover_text(
             "Captures by itself once the board has moved to a new area and the view has been steady for ~0.8 s. A rejected view is not retried until the scene changes.",
         );
+        let mut preview = self.board_scan.preview_mode;
+        let preview_resp = ui.checkbox(
+            &mut preview,
+            RichText::new("Preview mode (scan + live ghost)").size(11.5).color(p.text_dim),
+        );
+        if preview_resp.changed() {
+            self.board_scan.set_preview_mode(preview);
+            self.reset_canvas_for_board_mode();
+        }
+        preview_resp.on_hover_text(
+            "Shows the current stitched scan in the main preview with the live camera as a translucent ghost. Features are matched continuously; the live view attaches to the scan as soon as matching succeeds. Capture with F7 as usual.",
+        );
+        if self.board_scan.preview_mode {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Ghost opacity").size(11.0).color(p.text_dim));
+                let mut op = self
+                    .board_scan
+                    .preview_opacity
+                    .clamp(PREVIEW_OPACITY_MIN, PREVIEW_OPACITY_MAX);
+                ui.spacing_mut().slider_width = 104.0;
+                if ui
+                    .add(Slider::new(&mut op, PREVIEW_OPACITY_MIN..=PREVIEW_OPACITY_MAX).show_value(false))
+                    .on_hover_text("Opacity of the live camera ghost over the stitched scan.")
+                    .changed()
+                {
+                    self.board_scan.set_preview_opacity(op);
+                }
+                ui.label(
+                    RichText::new(format!("{:.0}%", self.board_scan.preview_opacity * 100.0))
+                        .size(10.5)
+                        .monospace()
+                        .color(p.text_dim),
+                );
+            });
+            if tiles == 0 {
+                ui.label(
+                    RichText::new("Capture the first tile (F7) to see the scan preview.")
+                        .size(10.5)
+                        .color(p.text_faint),
+                );
+            }
+        }
 
         // ---- Undo / reset --------------------------------------------------
         ui.add_space(6.0);

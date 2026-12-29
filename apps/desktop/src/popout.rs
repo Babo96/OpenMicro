@@ -275,8 +275,14 @@ impl OpenMicroApp {
             PopoutAction::ZoomOut => self.zoom_by(0.8, None),
             PopoutAction::CycleZoom => self.cycle_zoom(),
             PopoutAction::Escape => {
-                // Never closes the popout; commits/cancels/escapes like the main canvas.
-                self.mark.escape();
+                // Never closes the popout; leaves Board Scan Preview mode first,
+                // otherwise commits/cancels/escapes like the main canvas.
+                if self.board_scan.mode_active && self.board_scan.preview_mode {
+                    self.board_scan.set_preview_mode(false);
+                    self.reset_canvas_for_board_mode();
+                } else {
+                    self.mark.escape();
+                }
             }
             PopoutAction::SelectTool => self.cancel_tool(),
             PopoutAction::Tool(tool) => self.set_tool(tool),
