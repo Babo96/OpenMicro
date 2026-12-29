@@ -5,7 +5,7 @@ use eframe::egui::{self, Context, RichText, Stroke};
 use om_measure::LengthUnit;
 
 use crate::app::OpenMicroApp;
-use crate::marking::{CanvasPending, Tool};
+use crate::marking::{CanvasPending, CanvasTarget, Tool};
 use crate::theme::{self, alpha};
 use crate::widgets::ToastKind;
 
@@ -16,15 +16,23 @@ const PRESETS: [(&str, &str); 3] = [
     ("Pin pitch 0.5 mm", "0.5"),
 ];
 
+/// Widget id for the calibration window in `target`'s viewport. The window can
+/// be shown in both the main window and the popout; per-target ids keep the
+/// egui widget/text-edit state of the two instances independent.
+fn calib_id(base: &str, target: CanvasTarget) -> egui::Id {
+    egui::Id::unique((base, target))
+}
+
 impl OpenMicroApp {
-    pub fn ui_calibration_window(&mut self, ctx: &Context) {
+    pub fn ui_calibration_window(&mut self, ctx: &Context, target: CanvasTarget) {
         if !self.mark.calib_window {
-            self.mark.calib_window_rect = None;
+            self.mark.set_calib_window_rect(target, None);
             return;
         }
         let p = self.palette();
         let mut open = true;
         let resp = egui::Window::new("Calibration")
+            .id(calib_id("om_calibration_window", target))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
@@ -83,13 +91,13 @@ impl OpenMicroApp {
                     ui.label(RichText::new("Custom").size(11.5).color(p.text_dim));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.mark.calib_known)
-                            .id(egui::Id::unique("om_calib_known"))
+                            .id(calib_id("om_calib_known", target))
                             .desired_width(72.0)
                             .hint_text("length"),
                     );
                     let unit = self.mark.calib_unit;
                     let mut chosen = unit;
-                    egui::ComboBox::from_id_salt("om_calib_unit")
+                    egui::ComboBox::from_id_salt(calib_id("om_calib_unit", target))
                         .width(62.0)
                         .selected_text(unit.symbol())
                         .show_ui(ui, |ui| {
@@ -106,7 +114,7 @@ impl OpenMicroApp {
                     ui.label(RichText::new("Note").size(11.5).color(p.text_dim));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.mark.calib_note)
-                            .id(egui::Id::unique("om_calib_note"))
+                            .id(calib_id("om_calib_note", target))
                             .desired_width(196.0)
                             .hint_text("reference, zoom, objective…"),
                     );
@@ -169,7 +177,7 @@ impl OpenMicroApp {
                     ui.label(RichText::new("Display unit").size(11.5).color(p.text_dim));
                     let unit = self.mark.display_unit;
                     let mut chosen = unit;
-                    egui::ComboBox::from_id_salt("om_calib_display_unit")
+                    egui::ComboBox::from_id_salt(calib_id("om_calib_display_unit", target))
                         .width(70.0)
                         .selected_text(unit.symbol())
                         .show_ui(ui, |ui| {
@@ -210,13 +218,14 @@ impl OpenMicroApp {
                 );
             });
         if let Some(r) = resp {
-            self.mark.calib_window_rect = Some(r.response.rect);
+            self.mark
+                .set_calib_window_rect(target, Some(r.response.rect));
         } else {
-            self.mark.calib_window_rect = None;
+            self.mark.set_calib_window_rect(target, None);
         }
         if !open {
             self.mark.calib_window = false;
-            self.mark.calib_window_rect = None;
+            self.mark.clear_calib_window_rects();
             if self.mark.calib_picking {
                 self.mark.calib_picking = false;
                 if matches!(self.mark.pending, CanvasPending::CalibrationFirst { .. }) {

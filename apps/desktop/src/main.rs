@@ -8,6 +8,7 @@
 //! - [`top_bar`]: title bar, instrument strip, status bar
 //! - [`controls_panel`]: icon rail, context panel (Capture), inspector
 //! - [`camera_view`]: canvas, pan/zoom, overlays, floating toolbar
+//! - [`popout`]: camera popout presentation window (second native viewport)
 //! - [`marking`]: marking/measurement state, screen↔image transform, pure helpers
 //! - [`marking_canvas`]: canvas marking/caliper interaction, overlay painting, inline labels
 //! - [`calibration_ui`]: non-modal calibration window
@@ -43,6 +44,7 @@ mod library_ui;
 mod marking;
 mod marking_canvas;
 mod placeholders;
+mod popout;
 mod processing_ui;
 mod recording;
 mod session;
