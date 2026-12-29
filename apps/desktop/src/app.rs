@@ -1157,8 +1157,21 @@ impl OpenMicroApp {
             return;
         }
         if self.mark.selected_annotation.is_some() {
+            let had_vertex = self.mark.selected_trace_vertex.is_some();
             if self.mark.delete_selected() {
-                self.toast(ToastKind::Info, "Marking deleted", Some("⌘Z restores it.".into()));
+                if had_vertex && self.mark.selected_annotation.is_some() {
+                    self.toast(
+                        ToastKind::Info,
+                        "Point removed",
+                        Some("⌘Z restores it.".into()),
+                    );
+                } else {
+                    self.toast(
+                        ToastKind::Info,
+                        "Marking deleted",
+                        Some("⌘Z restores it.".into()),
+                    );
+                }
             }
         } else if self.mark.selected_measurement.is_some() && self.mark.delete_selected() {
             self.toast(ToastKind::Info, "Measurement deleted", None);

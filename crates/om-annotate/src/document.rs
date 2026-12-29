@@ -484,6 +484,33 @@ impl AnnotationDocument {
         }
     }
 
+    /// Push one undo snapshot without mutating the document, for the start of
+    /// an interactive edit (e.g. dragging a trace vertex). Pair with
+    /// [`AnnotationDocument::update_trace_points_live`] and call once per
+    /// gesture so undo/redo step over the whole drag. Clears the redo stack.
+    pub fn checkpoint(&mut self) {
+        self.push_undo();
+    }
+
+    /// Replace a trace's points WITHOUT pushing an undo snapshot, for per-frame
+    /// updates between [`AnnotationDocument::checkpoint`] and gesture release.
+    /// Returns `false` (and changes nothing) when the id is missing or is not a
+    /// trace; returns `false` when the points are already identical.
+    pub fn update_trace_points_live(&mut self, id: u64, points: Vec<[f32; 2]>) -> bool {
+        let Some(a) = self.annotation_mut(id) else {
+            return false;
+        };
+        if let AnnotationKind::Trace { points: existing } = &mut a.kind {
+            if *existing == points {
+                return false;
+            }
+            *existing = points;
+            true
+        } else {
+            false
+        }
+    }
+
     /// All annotations across layers in layer order.
     pub fn annotations(&self) -> impl Iterator<Item = &Annotation> {
         self.layers.iter().flat_map(|l| l.annotations.iter())

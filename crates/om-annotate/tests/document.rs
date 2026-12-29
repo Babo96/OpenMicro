@@ -445,6 +445,63 @@ fn add_trace_with_color_is_one_undo_and_keeps_layer_ink() {
 }
 
 #[test]
+fn checkpoint_and_live_updates_form_one_undo_redo_step() {
+    let mut doc = doc_with_layer();
+    let original = vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]];
+    let id = doc.add_trace(original.clone());
+    let callout = doc.add_callout([5.0, 5.0], "x", [1.0, 1.0]);
+    let depth = doc.undo_depth();
+
+    // Starting a drag pushes exactly one snapshot.
+    doc.checkpoint();
+    assert_eq!(doc.undo_depth(), depth + 1);
+
+    // Multiple live updates mutate the points without touching undo/redo.
+    let mut moved = original.clone();
+    for step in 1..=4 {
+        moved[1] = [10.0, step as f32 * 2.0];
+        assert!(doc.update_trace_points_live(id, moved.clone()));
+        assert_eq!(doc.undo_depth(), depth + 1, "live update pushed undo");
+    }
+    // Identical points are a no-op; non-traces are rejected.
+    assert!(!doc.update_trace_points_live(id, moved.clone()));
+    assert_eq!(doc.undo_depth(), depth + 1);
+    assert!(!doc.update_trace_points_live(callout, vec![[0.0, 0.0], [1.0, 1.0]]));
+    assert!(!doc.update_trace_points_live(9999, vec![[0.0, 0.0], [1.0, 0.0]]));
+    match &doc.annotation(id).unwrap().kind {
+        AnnotationKind::Trace { points } => assert_eq!(points, &moved),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // One undo restores the pre-drag points, one redo restores the final drag.
+    assert!(doc.undo());
+    match &doc.annotation(id).unwrap().kind {
+        AnnotationKind::Trace { points } => assert_eq!(points, &original),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert!(doc.redo());
+    match &doc.annotation(id).unwrap().kind {
+        AnnotationKind::Trace { points } => assert_eq!(points, &moved),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn live_trace_update_does_not_clear_redo_stack() {
+    let mut doc = doc_with_layer();
+    let id = doc.add_trace(vec![[0.0, 0.0], [10.0, 0.0]]);
+    assert!(doc.update_trace_points(id, vec![[0.0, 0.0], [10.0, 10.0]]));
+    assert!(doc.undo());
+    assert!(doc.can_redo());
+    // A live update (not preceded by checkpoint) leaves redo intact.
+    assert!(doc.update_trace_points_live(id, vec![[0.0, 0.0], [5.0, 5.0]]));
+    assert!(doc.can_redo());
+    // Checkpoint DOES clear redo (it starts a new undoable edit).
+    doc.checkpoint();
+    assert!(!doc.can_redo());
+}
+
+#[test]
 fn update_trace_points_is_single_undo_and_rejects_non_traces_or_noops() {
     let mut doc = doc_with_layer();
     let id = doc.add_trace(vec![[0.0, 0.0], [10.0, 0.0]]);

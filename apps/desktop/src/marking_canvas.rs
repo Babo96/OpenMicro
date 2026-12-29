@@ -15,9 +15,9 @@ use crate::app::OpenMicroApp;
 use crate::icons::{self, Icon};
 use crate::marking::{
     annotation_bounds, default_callout_offset, detect_live_auto_trace, format_px_value,
-    hit_annotation, hit_measurement, ink_color, segment_readout, snap_trace_point, verdict_color,
-    verdict_text, CanvasPending, CanvasTarget, LiveAutoTraceError, Tool, TraceSnap, ViewTransform,
-    ACCENT,
+    hit_annotation, hit_measurement, ink_color, paint_trace_vertex_handles, segment_readout,
+    snap_trace_point, verdict_color, verdict_text, CanvasPending, CanvasTarget, LiveAutoTraceError,
+    Tool, TraceSnap, ViewTransform, ACCENT,
 };
 use crate::theme::alpha;
 use crate::widgets::{self, ToastKind};
@@ -123,6 +123,35 @@ impl OpenMicroApp {
             }
         }
 
+        // Select mode: dragging a vertex of the selected editable trace moves
+        // that point (and consumes the drag so the canvas does not pan).
+        if self.mark.tool == Tool::Select && !self.mark.calib_picking {
+            if response.drag_started_by(PointerButton::Primary) && !over_ui {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if tr.img_rect.contains(pos) {
+                        if let Some(i) = self.mark.trace_vertex_at_screen(
+                            pos,
+                            |p| tr.image_to_screen(p),
+                            10.0,
+                        ) {
+                            self.mark.trace_drag_start(i);
+                        }
+                    }
+                }
+            }
+            if response.dragged_by(PointerButton::Primary) && self.mark.trace_drag.is_some() {
+                consumed = true;
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let p = tr.screen_to_image_clamped(pos, dims);
+                    self.mark.trace_drag_update(p);
+                }
+            }
+            if response.drag_stopped_by(PointerButton::Primary) && self.mark.trace_drag.is_some() {
+                self.mark.trace_drag_finish();
+                consumed = true;
+            }
+        }
+
         // Double-click while Trace is armed finishes the open path (never adds a
         // duplicate vertex); Auto trace consumes it so the second click of a
         // double-click never adds a duplicate or triggers another action.
@@ -208,6 +237,16 @@ impl OpenMicroApp {
             Tool::Select => {
                 if !inside {
                     self.mark.clear_selection();
+                    return;
+                }
+                // Clicking a vertex of the selected editable trace selects
+                // that point without clearing the selection; clicking
+                // anywhere else clears the vertex selection and continues
+                // with normal body hit-testing.
+                if self
+                    .mark
+                    .pick_selected_trace_vertex(pos, |p| tr.image_to_screen(p), 10.0)
+                {
                     return;
                 }
                 let tol = tr.screen_len_to_image(10.0).max(0.01);
@@ -573,6 +612,25 @@ impl OpenMicroApp {
                         painter.circle_filled(tr.image_to_screen(*p), 2.5, ink);
                     }
                 }
+            }
+        }
+
+        // Vertex edit handles for the selected editable Trace (Select tool).
+        if self.mark.tool == Tool::Select && !self.mark.calib_picking {
+            if let Some((id, points)) = self.mark.selected_editable_trace() {
+                let ink = self
+                    .mark
+                    .annotations
+                    .annotation(id)
+                    .map(ink_color)
+                    .unwrap_or(ACCENT);
+                paint_trace_vertex_handles(
+                    painter,
+                    &points,
+                    |p| tr.image_to_screen(p),
+                    self.mark.selected_trace_vertex,
+                    ink,
+                );
             }
         }
     }

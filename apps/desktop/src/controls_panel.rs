@@ -1320,6 +1320,8 @@ impl OpenMicroApp {
         let is_trace = matches!(ann.kind, AnnotationKind::Trace { .. });
         let mut delete = false;
         let mut picked_color: Option<[u8; 3]> = None;
+        let mut trim_start = false;
+        let mut trim_end = false;
 
         theme::card(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1372,6 +1374,70 @@ impl OpenMicroApp {
                         }
                     }
                 });
+                ui.add_space(4.0);
+                let points_len = match &ann.kind {
+                    AnnotationKind::Trace { points } => points.len(),
+                    _ => 0,
+                };
+                let locked = self
+                    .mark
+                    .annotations
+                    .layer(ann.layer_id)
+                    .map(|l| l.locked)
+                    .unwrap_or(false);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Points: {points_len}")).size(10.5).color(p.text_dim));
+                    ui.add_space(4.0);
+                    ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                    let trim_btn = |label: &str| {
+                        Button::new(RichText::new(label).size(10.5).color(p.text_dim))
+                            .fill(p.raised)
+                            .stroke(Stroke::new(1.0, p.line_soft))
+                            .corner_radius(5)
+                            .min_size(vec2(0.0, 20.0))
+                    };
+                    let start_tip = if points_len <= 2 {
+                        "Remove the first point (trim trace start; removes a 2-point trace)"
+                    } else {
+                        "Remove the first point (trim trace start)"
+                    };
+                    let end_tip = if points_len <= 2 {
+                        "Remove the last point (trim trace end; removes a 2-point trace)"
+                    } else {
+                        "Remove the last point (trim trace end)"
+                    };
+                    let start_btn = ui
+                        .add_enabled(!locked, trim_btn("− Start"))
+                        .on_hover_text(start_tip)
+                        .on_disabled_hover_text("Layer is locked");
+                    if start_btn.clicked() {
+                        trim_start = true;
+                    }
+                    let end_btn = ui
+                        .add_enabled(!locked, trim_btn("− End"))
+                        .on_hover_text(end_tip)
+                        .on_disabled_hover_text("Layer is locked");
+                    if end_btn.clicked() {
+                        trim_end = true;
+                    }
+                });
+                if let Some(v) = self.mark.selected_trace_vertex {
+                    if v < points_len {
+                        ui.label(
+                            RichText::new(format!(
+                                "Point {} of {points_len} selected · Delete removes it",
+                                v + 1
+                            ))
+                            .size(10.0)
+                            .color(p.text_dim),
+                        );
+                    }
+                }
+                ui.label(
+                    RichText::new("Drag any point on the canvas to move it")
+                        .size(10.0)
+                        .color(p.text_faint),
+                );
             }
             if let Some(b) = ann.badge {
                 kv_row(ui, p, "Badge", &format!("#{b}"));
@@ -1435,12 +1501,21 @@ impl OpenMicroApp {
         if let Some(rgb) = picked_color {
             self.mark.annotations.update_annotation_style(id, Some(rgb), None);
         }
-        if delete && self.mark.delete_selected() {
-            self.toast(
-                ToastKind::Info,
-                "Marking deleted",
-                Some("⌘Z restores it.".into()),
-            );
+        if trim_start {
+            self.mark.trim_selected_trace_start();
+        } else if trim_end {
+            self.mark.trim_selected_trace_end();
+        } else if delete && self.mark.delete_selected() {
+            let still_trace = self.mark.selected_annotation == Some(id);
+            if still_trace && is_trace {
+                self.toast(ToastKind::Info, "Point removed", Some("⌘Z restores it.".into()));
+            } else {
+                self.toast(
+                    ToastKind::Info,
+                    "Marking deleted",
+                    Some("⌘Z restores it.".into()),
+                );
+            }
         }
     }
 
