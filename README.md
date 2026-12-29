@@ -51,6 +51,11 @@ searchable library of everything you captured.
   (`Q` cycles 45° / 90° / Free; hold **Shift** for a free angle), live angle + length readout.
   Each new path cycles a **different ink color** (six-swatch picker; recolor selected paths).
   Hover a trace endpoint to **continue** it in place (`Alt` starts a new path there).
+- **Trace editing (manual + auto traces)** — select any trace to show vertex handles: drag any point
+  to reshape it, click a point and press **Delete** to remove it, and trim points from either end
+  with **− Start** / **− End** in the inspector (or the still-image editor). Trimming below two
+  points removes the trace; every edit is one undo step, mirrors to the pop-out, and persists in
+  still-image sidecars.
 - **Calibrated measuring** — two-point calibration from pin pitches (2.54 / 1.27 / 0.5 mm) or a
   known length; units mm / µm / mil / inch.
 - **Quick Caliper (`M`)** — Distance / Width / Diameter in two clicks, pinned calipers, midpoint HUD.
@@ -61,6 +66,15 @@ searchable library of everything you captured.
 - **Tile & stitch (F7)** — move the board, capture overlapping tiles, auto-stitch into one high-res
   panorama. Handles a moving board on a static background, rejects duplicate/no-movement captures,
   live overlap hint, auto-capture when steady, undo last tile, reset side.
+- **Sharpness-first blending** — overlaps are weighted toward each tile's **central, sharpest**
+  pixels (centre + local/global sharpness weighting) instead of a flat 50/50 average. A same-position
+  capture that is sharper than what is already there is accepted as a **sharpness upgrade**, so
+  refocusing and capturing again upgrades the stitched photo to maximum sharpness.
+- **Preview mode** — toggle **Preview mode** in the Board Scan panel: the main preview shows the
+  current stitched scan and the live camera as a translucent **ghost layer**. Features are matched
+  continuously; as soon as the live frame is matched, the ghost **attaches live** to the scan at its
+  true position (with inlier/confidence status and an opacity slider). Capture with F7 as usual;
+  `Esc` leaves preview mode. Works in the pop-out window too.
 - **Front / Back scanning** — independent stitched mosaics for both sides of a PCB.
 - **Two-sided alignment** — automatically by board shape, by vias/holes (RANSAC on detected circular
   through-holes), combined, or **manually** by clicking matching features in zoomable panes
