@@ -2599,6 +2599,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "om-edf"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "om-stitch",
+ "thiserror 2.0.27",
+]
+
+[[package]]
 name = "om-encode"
 version = "0.1.0"
 dependencies = [

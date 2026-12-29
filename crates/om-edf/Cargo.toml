@@ -1,0 +1,13 @@
+[package]
+name = "om-edf"
+version.workspace = true
+edition.workspace = true
+description = "Pure-Rust focus stacking / extended depth of field (EDF) engine"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+om-stitch.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+image.workspace = true
