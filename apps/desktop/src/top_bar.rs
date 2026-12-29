@@ -142,6 +142,26 @@ impl OpenMicroApp {
                                 self.open_settings_window();
                             }
                         }
+                        // Pop out the camera canvas into a second native
+                        // presentation window (mirrored, fully editable).
+                        let popout_tip = if self.popout_open {
+                            "Close camera popout"
+                        } else {
+                            "Pop out camera — presentation window (mirrored, editable)"
+                        };
+                        if widgets::icon_toggle(
+                            ui,
+                            &p,
+                            Icon::PopOut,
+                            popout_tip,
+                            self.popout_open,
+                            vec2(28.0, 28.0),
+                        )
+                        .clicked()
+                        {
+                            self.toggle_camera_popout();
+                            ui.ctx().request_repaint();
+                        }
                         theme::vline(ui, &p, 20.0);
 
                         // Panel toggles (inspector, dock, left panel)

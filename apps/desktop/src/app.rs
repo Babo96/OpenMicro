@@ -9,7 +9,9 @@ use om_core::orientation::ImageOrientation;
 
 use crate::dock::DockTab;
 use crate::focus_helper::FocusHelper;
-use crate::marking::{export_csv, format_microns_per_px, CaliperKind, MarkingState, Tool};
+use crate::marking::{
+    export_csv, format_microns_per_px, CaliperKind, CanvasTarget, MarkingState, Tool,
+};
 use crate::recording::{self, RecordOptions};
 use crate::session::{format_fps, CameraSession, SessionStatus};
 use crate::theme::{self, Palette};
@@ -177,6 +179,13 @@ pub struct OpenMicroApp {
     pub canvas: CanvasState,
     pub mark: MarkingState,
 
+    // Camera popout presentation window (second native viewport). Shares the
+    // live frame and `mark` document/tool/selection with the main window; only
+    // the view transform is its own.
+    pub popout_open: bool,
+    pub popout_canvas: CanvasState,
+    pub popout_fullscreen: bool,
+
     // Inspector selection (control id)
     pub selected_control: Option<String>,
 
@@ -258,6 +267,9 @@ impl OpenMicroApp {
             last_snap: None,
             canvas: CanvasState::default(),
             mark: MarkingState::new(),
+            popout_open: false,
+            popout_canvas: CanvasState::default(),
+            popout_fullscreen: false,
             selected_control: None,
             toasts: Vec::new(),
             histogram: None,
@@ -1312,7 +1324,7 @@ impl OpenMicroApp {
 pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     if app.focus_mode {
         app.focus_only_ui(ui);
-        app.ui_calibration_window(_ctx);
+        app.ui_calibration_window(_ctx, CanvasTarget::Main);
         app.ui_two_sided_window(_ctx);
         app.ui_focus_stack_window(_ctx);
         app.ui_settings_window(_ctx);
@@ -1339,7 +1351,7 @@ pub fn build_ui(app: &mut OpenMicroApp, ui: &mut Ui, _ctx: &Context) {
     }
 
     app.ui_central(ui);
-    app.ui_calibration_window(_ctx);
+    app.ui_calibration_window(_ctx, CanvasTarget::Main);
     app.ui_two_sided_window(_ctx);
     app.ui_focus_stack_window(_ctx);
     app.ui_settings_window(_ctx);
@@ -1350,6 +1362,11 @@ impl eframe::App for OpenMicroApp {
         let ctx = ui.ctx().clone();
         self.frame_begin(&ctx);
         build_ui(self, ui, &ctx);
+        // Mirrored camera popout (second native window). The popout callback
+        // runs its own viewport pass on this thread; it temporarily swaps the
+        // popout's CanvasState/DPI into `self` and restores the main view
+        // before returning here, so main frame_end / next frame are untouched.
+        self.ui_camera_popout(&ctx);
         self.frame_end(&ctx);
     }
 

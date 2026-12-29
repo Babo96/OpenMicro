@@ -15,7 +15,7 @@ use crate::icons::{self, Icon};
 use crate::marking::{
     annotation_bounds, default_callout_offset, format_px_value, hit_annotation, hit_measurement,
     ink_color, segment_readout, snap_trace_point, verdict_color, verdict_text, CanvasPending,
-    Tool, TraceSnap, ViewTransform, ACCENT,
+    CanvasTarget, Tool, TraceSnap, ViewTransform, ACCENT,
 };
 use crate::theme::alpha;
 use crate::widgets;
@@ -48,13 +48,14 @@ impl OpenMicroApp {
         tr: ViewTransform,
         dims: [u32; 2],
         pointer: Option<Pos2>,
+        target: CanvasTarget,
     ) -> bool {
         let over_ui = pointer
             .map(|p| {
                 self.mark.overlay_blocks.iter().any(|r| r.contains(p))
                     || self
                         .mark
-                        .calib_window_rect
+                        .calib_window_rect(target)
                         .map(|r| r.contains(p))
                         .unwrap_or(false)
             })
@@ -134,7 +135,7 @@ impl OpenMicroApp {
         } else if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 if !over_ui {
-                    self.canvas_click_at(pos, tr, dims, shift, alt);
+                    self.canvas_click_at(pos, tr, dims, shift, alt, target);
                 }
             }
         }
@@ -179,6 +180,7 @@ impl OpenMicroApp {
         dims: [u32; 2],
         shift: bool,
         alt: bool,
+        target: CanvasTarget,
     ) {
         let p = tr.screen_to_image_clamped(pos, dims);
         let inside = tr.img_rect.contains(pos);
@@ -237,7 +239,7 @@ impl OpenMicroApp {
                 let id = self.mark.annotations.add_callout(p, "", offset);
                 self.mark.select_annotation(id);
                 // Chain: after Enter the Callout tool stays armed for the next badge.
-                self.mark.open_text_entry(id, true);
+                self.mark.open_text_entry(id, true, target);
             }
             Tool::Text => {
                 if !inside {
@@ -245,7 +247,7 @@ impl OpenMicroApp {
                 }
                 let id = self.mark.annotations.add_text(p, "");
                 self.mark.select_annotation(id);
-                self.mark.open_text_entry(id, false);
+                self.mark.open_text_entry(id, false, target);
             }
             Tool::Pin => {
                 if !inside {
@@ -797,7 +799,19 @@ impl OpenMicroApp {
     }
 
     /// Inline label editor anchored next to the callout/text being placed.
-    pub fn ui_text_entry(&mut self, ctx: &egui::Context, tr: ViewTransform, canvas: Rect) {
+    /// Only the viewport that owns the entry (`text_entry_view`) renders and
+    /// focuses the floating editor; the other viewport still paints the live
+    /// text preview from the shared document.
+    pub fn ui_text_entry(
+        &mut self,
+        ctx: &egui::Context,
+        tr: ViewTransform,
+        canvas: Rect,
+        target: CanvasTarget,
+    ) {
+        if self.mark.text_entry_view != target {
+            return;
+        }
         let Some(entry) = self.mark.text_entry.clone() else {
             return;
         };

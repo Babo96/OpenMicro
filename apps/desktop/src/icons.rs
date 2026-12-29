@@ -31,6 +31,7 @@ pub enum Icon {
     PanelLeft,
     PanelRight,
     PanelBottom,
+    PopOut,
     ChevronDown,
     Check,
     Close,
@@ -261,6 +262,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, stroke_w
             rrect(1.8, 2.8, 14.2, 13.2, 1.8);
             line((1.8, 9.6), (14.2, 9.6));
             fill_rrect(2.3, 9.9, 13.7, 12.7, 0.5);
+        }
+        Icon::PopOut => {
+            // Presentation window: frame with an arrow leaving the top-right.
+            rrect(1.8, 4.2, 11.0, 13.2, 1.8);
+            line((7.8, 8.2), (13.8, 2.2));
+            poly(&[(9.6, 2.2), (13.8, 2.2), (13.8, 6.4)]);
         }
         Icon::ChevronDown => {
             poly(&[(4.4, 6.0), (8.0, 9.6), (11.6, 6.0)]);

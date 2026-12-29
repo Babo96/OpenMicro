@@ -13,8 +13,8 @@ use crate::app::{OpenMicroApp, Workspace, MAX_ZOOM, MIN_ZOOM};
 use crate::focus_helper::paint_focus_bars;
 use crate::icons::{self, Icon};
 use crate::marking::{
-    format_microns_per_px, CaliperKind, CanvasPending, Tool, TraceSnap, ViewTransform,
-    TRACE_PALETTE, TRACE_PALETTE_NAMES,
+    format_microns_per_px, CaliperKind, CanvasPending, CanvasTarget, Tool, TraceSnap,
+    ViewTransform, TRACE_PALETTE, TRACE_PALETTE_NAMES,
 };
 use crate::marking::trace_ink_hex;
 use crate::session::SessionStatus;
@@ -153,6 +153,14 @@ impl OpenMicroApp {
     // -----------------------------------------------------------------------
 
     pub fn ui_canvas(&mut self, ui: &mut Ui) {
+        self.ui_canvas_for(ui, CanvasTarget::Main);
+    }
+
+    /// Shared camera canvas for a viewport: the main window canvas and the
+    /// mirrored popout window paint the same live/frozen frame, overlays and
+    /// floating UI. The caller swaps in the target's own `CanvasState` and
+    /// DPI (`ppp`) around a popout render.
+    pub fn ui_canvas_for(&mut self, ui: &mut Ui, target: CanvasTarget) {
         let p = self.palette();
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point().max(0.5);
@@ -231,7 +239,8 @@ impl OpenMicroApp {
         let dims_arr = dims.unwrap_or([1, 1]);
         let scale = self.point_scale();
         let tr_pre = ViewTransform::new(rect, self.canvas.pan, dims_arr, scale);
-        let tool_consumed_drag = self.canvas_tool_input(&response, tr_pre, dims_arr, pointer);
+        let tool_consumed_drag =
+            self.canvas_tool_input(&response, tr_pre, dims_arr, pointer, target);
 
         let primary_down = response.dragged_by(PointerButton::Primary);
         let middle_down = response.dragged_by(PointerButton::Middle);
@@ -485,7 +494,7 @@ impl OpenMicroApp {
         }
 
         // ---- Inline label editor for a fresh callout / text ----------------
-        self.ui_text_entry(&ctx, tr, rect);
+        self.ui_text_entry(&ctx, tr, rect, target);
     }
 
     /// Compact focus meter HUD (Solder preset / focus mode): history bars,

@@ -336,6 +336,18 @@ pub enum CanvasPending {
     },
 }
 
+/// Which native viewport a canvas surface belongs to. The marking document is
+/// shared by both; only the view transform and transient widget ownership
+/// (inline label editor, calibration window rect) are per-viewport.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum CanvasTarget {
+    /// Main window canvas (Library still viewer uses its own markup type).
+    #[default]
+    Main,
+    /// Mirrored camera popout window.
+    Popout,
+}
+
 /// Inline label editor opened right after placing a callout/text.
 #[derive(Clone, Debug)]
 pub struct TextEntry {
@@ -469,6 +481,9 @@ pub struct MarkingState {
     pub pinned: Vec<u64>,
     pub pending: CanvasPending,
     pub text_entry: Option<TextEntry>,
+    /// Viewport that owns (renders + focuses) the inline label editor. The
+    /// other viewport still paints the annotation's live text preview.
+    pub text_entry_view: CanvasTarget,
     /// Trace tool options: snap mode, next path colour, swatch popover.
     pub trace: TraceUiState,
     /// Endpoint hover for Continue (Idle Trace tool).
@@ -481,8 +496,10 @@ pub struct MarkingState {
     pub calib_unit: LengthUnit,
     pub calib_note: String,
     pub calib_error: Option<String>,
-    /// Screen rect of the calibration window (excluded from canvas input).
-    pub calib_window_rect: Option<Rect>,
+    /// Screen rect of the calibration window per viewport (excluded from that
+    /// viewport's canvas input; the window can be shown in both windows).
+    pub calib_window_rect_main: Option<Rect>,
+    pub calib_window_rect_popout: Option<Rect>,
 
     // Inspector edit buffers (synced when the selection changes)
     pub buffer_for: Option<BufferTarget>,
@@ -517,6 +534,7 @@ impl MarkingState {
             pinned: Vec::new(),
             pending: CanvasPending::None,
             text_entry: None,
+            text_entry_view: CanvasTarget::Main,
             trace: TraceUiState::default(),
             trace_hover: None,
             calib_window: false,
@@ -525,7 +543,8 @@ impl MarkingState {
             calib_unit: LengthUnit::Millimeters,
             calib_note: String::new(),
             calib_error: None,
-            calib_window_rect: None,
+            calib_window_rect_main: None,
+            calib_window_rect_popout: None,
             buffer_for: None,
             label_buffer: String::new(),
             badge_buffer: String::new(),
@@ -579,7 +598,9 @@ impl MarkingState {
         had
     }
 
-    pub fn open_text_entry(&mut self, annotation_id: u64, chain: bool) {
+    /// Open the inline editor for `annotation_id`. `target` is the viewport
+    /// that placed the object and therefore owns the floating editor.
+    pub fn open_text_entry(&mut self, annotation_id: u64, chain: bool, target: CanvasTarget) {
         self.commit_text_entry();
         self.text_entry = Some(TextEntry {
             annotation_id,
@@ -587,10 +608,12 @@ impl MarkingState {
             first_frame: true,
             chain,
         });
+        self.text_entry_view = target;
     }
 
     /// Close the inline editor and write its buffer into the annotation.
     pub fn commit_text_entry(&mut self) {
+        self.text_entry_view = CanvasTarget::Main;
         let Some(entry) = self.text_entry.take() else {
             return;
         };
@@ -598,6 +621,38 @@ impl MarkingState {
             self.annotations
                 .update_annotation_text(entry.annotation_id, entry.buffer.trim().to_string());
         }
+    }
+
+    /// Hand an inline editor owned by `target` back to the main window: commit
+    /// its buffer and reset ownership. Used when the popout window closes so
+    /// the main window never shows a stale editor.
+    pub fn release_text_entry_from(&mut self, target: CanvasTarget) {
+        if self.text_entry.is_some() && self.text_entry_view == target {
+            self.commit_text_entry();
+        }
+        if self.text_entry_view == target {
+            self.text_entry_view = CanvasTarget::Main;
+        }
+    }
+
+    /// Screen rect of the calibration window in `target`'s viewport.
+    pub fn calib_window_rect(&self, target: CanvasTarget) -> Option<Rect> {
+        match target {
+            CanvasTarget::Main => self.calib_window_rect_main,
+            CanvasTarget::Popout => self.calib_window_rect_popout,
+        }
+    }
+
+    pub fn set_calib_window_rect(&mut self, target: CanvasTarget, rect: Option<Rect>) {
+        match target {
+            CanvasTarget::Main => self.calib_window_rect_main = rect,
+            CanvasTarget::Popout => self.calib_window_rect_popout = rect,
+        }
+    }
+
+    pub fn clear_calib_window_rects(&mut self) {
+        self.calib_window_rect_main = None;
+        self.calib_window_rect_popout = None;
     }
 
     // --------------------------------------------------------------- selection
@@ -628,6 +683,7 @@ impl MarkingState {
         if let Some(id) = self.selected_annotation.take() {
             if self.annotations.remove_annotation(id) {
                 self.text_entry = None;
+                self.text_entry_view = CanvasTarget::Main;
                 self.buffer_for = None;
                 return true;
             }
@@ -655,6 +711,7 @@ impl MarkingState {
         if let Some(e) = &self.text_entry {
             if self.annotations.annotation(e.annotation_id).is_none() {
                 self.text_entry = None;
+                self.text_entry_view = CanvasTarget::Main;
             }
         }
         let (anns, meas) = (&self.annotations, &self.measurements);
@@ -679,6 +736,7 @@ impl MarkingState {
         }
         // Undo while typing drops the open editor instead of committing it.
         self.text_entry = None;
+        self.text_entry_view = CanvasTarget::Main;
         let ok = self.annotations.undo();
         if ok {
             self.validate_selection();
@@ -692,6 +750,7 @@ impl MarkingState {
             return false;
         }
         self.text_entry = None;
+        self.text_entry_view = CanvasTarget::Main;
         let ok = self.annotations.redo();
         if ok {
             self.validate_selection();
@@ -2040,7 +2099,7 @@ mod tests {
         let id = s
             .annotations
             .add_callout([10.0, 10.0], "", default_callout_offset(1.0));
-        s.open_text_entry(id, true);
+        s.open_text_entry(id, true, CanvasTarget::Main);
         s.text_entry.as_mut().unwrap().buffer = "  STM32  ".into();
         s.escape();
         assert_eq!(
@@ -2051,13 +2110,62 @@ mod tests {
         assert!(s.text_entry.is_none());
         // Empty text keeps the badge with no label.
         let id2 = s.annotations.add_callout([1.0, 2.0], "", [20.0, -10.0]);
-        s.open_text_entry(id2, true);
+        s.open_text_entry(id2, true, CanvasTarget::Main);
         s.commit_text_entry();
         assert_eq!(
             s.annotations.annotation(id2).unwrap().text.as_deref(),
             Some("")
         );
         assert_eq!(s.annotations.annotation(id2).unwrap().badge, Some(2));
+    }
+
+    #[test]
+    fn inline_text_entry_ownership_is_per_viewport() {
+        let mut s = MarkingState::new();
+        assert_eq!(s.text_entry_view, CanvasTarget::Main);
+        let id = s
+            .annotations
+            .add_callout([10.0, 10.0], "", default_callout_offset(1.0));
+        s.open_text_entry(id, true, CanvasTarget::Popout);
+        assert_eq!(s.text_entry_view, CanvasTarget::Popout);
+        s.text_entry.as_mut().unwrap().buffer = " R12 ".into();
+        // Releasing the main viewport must not touch a popout-owned editor.
+        s.release_text_entry_from(CanvasTarget::Main);
+        assert!(s.text_entry.is_some());
+        assert_eq!(s.text_entry_view, CanvasTarget::Popout);
+        // Closing the popout commits the label and hands ownership to Main.
+        s.release_text_entry_from(CanvasTarget::Popout);
+        assert!(s.text_entry.is_none());
+        assert_eq!(s.text_entry_view, CanvasTarget::Main);
+        assert_eq!(
+            s.annotations.annotation(id).unwrap().text.as_deref(),
+            Some("R12")
+        );
+        // A fresh editor opened from the main canvas is not released by the popout.
+        let id2 = s.annotations.add_text([5.0, 5.0], "");
+        s.open_text_entry(id2, false, CanvasTarget::Main);
+        s.release_text_entry_from(CanvasTarget::Popout);
+        assert!(s.text_entry.is_some());
+        assert_eq!(s.text_entry_view, CanvasTarget::Main);
+        s.commit_text_entry();
+        assert_eq!(s.text_entry_view, CanvasTarget::Main);
+    }
+
+    #[test]
+    fn calibration_window_rects_are_per_viewport() {
+        let mut s = MarkingState::new();
+        let main_rect = Rect::from_min_size(Pos2::new(10.0, 20.0), vec2(300.0, 400.0));
+        let pop_rect = Rect::from_min_size(Pos2::new(500.0, 60.0), vec2(300.0, 400.0));
+        s.set_calib_window_rect(CanvasTarget::Main, Some(main_rect));
+        s.set_calib_window_rect(CanvasTarget::Popout, Some(pop_rect));
+        assert_eq!(s.calib_window_rect(CanvasTarget::Main), Some(main_rect));
+        assert_eq!(s.calib_window_rect(CanvasTarget::Popout), Some(pop_rect));
+        // Moving the popout's window does not clobber the main rect.
+        s.set_calib_window_rect(CanvasTarget::Popout, None);
+        assert_eq!(s.calib_window_rect(CanvasTarget::Main), Some(main_rect));
+        assert_eq!(s.calib_window_rect(CanvasTarget::Popout), None);
+        s.clear_calib_window_rects();
+        assert_eq!(s.calib_window_rect(CanvasTarget::Main), None);
     }
 
     #[test]
