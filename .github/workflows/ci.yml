@@ -1,0 +1,238 @@
+name: CI & Release
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Tests: every PR, every push to main and every tag, on all three OSes.
+  # ---------------------------------------------------------------------------
+  test:
+    name: Test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-22.04
+          - name: windows-x64
+            os: windows-latest
+          - name: macos-arm64
+            os: macos-14
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libudev-dev libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.name }}
+
+      - name: Cargo test (workspace)
+        run: cargo test --workspace --locked
+
+  # ---------------------------------------------------------------------------
+  # Packages: build release artifacts for main pushes and tags (not PRs).
+  # Artifacts: macOS universal .app zip, Linux x64 tar.gz, Windows x64 zip.
+  # ---------------------------------------------------------------------------
+  package:
+    name: Package (${{ matrix.name }})
+    if: github.event_name != 'pull_request'
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-universal
+            os: macos-14
+            artifact: OpenMicro-macOS-universal.zip
+          - name: linux-x64
+            os: ubuntu-22.04
+            artifact: OpenMicro-linux-x64.tar.gz
+          - name: windows-x64
+            os: windows-latest
+            artifact: OpenMicro-windows-x64.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libudev-dev libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS universal targets
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: package-${{ matrix.name }}
+
+      - name: Build & package macOS (universal)
+        if: runner.os == 'macOS'
+        run: |
+          ./scripts/package_macos.sh --universal
+          mkdir -p artifacts
+          ditto -c -k --keepParent dist/OpenMicro.app "artifacts/${ARTIFACT}"
+          ls -lh "artifacts/${ARTIFACT}"
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+
+      - name: Build & package Linux
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p openmicro
+          mkdir -p artifacts "dist/OpenMicro-linux-x64"
+          cp target/release/openmicro dist/OpenMicro-linux-x64/openmicro
+          cp packaging/linux/OpenMicro.desktop dist/OpenMicro-linux-x64/
+          cp packaging/linux/openmicro.png dist/OpenMicro-linux-x64/
+          cp packaging/linux/README.txt dist/OpenMicro-linux-x64/
+          tar -C dist -czf "artifacts/${ARTIFACT}" OpenMicro-linux-x64
+          ls -lh "artifacts/${ARTIFACT}"
+        env:
+          ARTIFACT: ${{ matrix.artifact }}
+
+      - name: Build & package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p openmicro
+          New-Item -ItemType Directory -Force -Path "dist/OpenMicro-windows-x64", "artifacts" | Out-Null
+          Copy-Item target/release/openmicro.exe "dist/OpenMicro-windows-x64/OpenMicro.exe"
+          Copy-Item packaging/windows/README.txt "dist/OpenMicro-windows-x64/README.txt"
+          $artifact = Join-Path "artifacts" "${{ matrix.artifact }}"
+          Compress-Archive -Path "dist/OpenMicro-windows-x64/*" -DestinationPath $artifact -Force
+          Get-Item $artifact | Format-List Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: artifacts/${{ matrix.artifact }}
+          if-no-files-found: error
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Latest main build: rolling pre-release (tag "main-latest"), refreshed on
+  # every push to main. Not a stable release — use vX.Y.Z tags for those.
+  # ---------------------------------------------------------------------------
+  publish-latest:
+    name: Publish latest main build (pre-release)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Refresh rolling "main-latest" pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -lh artifacts
+          NOTES="$(mktemp)"
+          cat > "$NOTES" <<EOF
+          Automatic latest build from \`main\` at commit ${GITHUB_SHA} ($(date -u +%Y-%m-%dT%H:%M:%SZ)).
+
+          Not a stable release — use tagged releases (\`vX.Y.Z\`) for those.
+
+          Assets:
+          - \`OpenMicro-macOS-universal.zip\` — macOS app bundle (arm64 + x86_64, ad-hoc signed)
+          - \`OpenMicro-linux-x64.tar.gz\` — Linux x64 binary + desktop entry + icon
+          - \`OpenMicro-windows-x64.zip\` — Windows x64 executable
+          EOF
+          gh release delete main-latest --cleanup-tag --yes || true
+          gh release create main-latest artifacts/* \
+            --target "$GITHUB_SHA" \
+            --title "main-latest (${GITHUB_SHA::7})" \
+            --prerelease \
+            --notes-file "$NOTES"
+
+  # ---------------------------------------------------------------------------
+  # Tag validation: tags must be semver like v1.2.3 or v1.2.3-rc.1
+  # ---------------------------------------------------------------------------
+  validate-tag:
+    name: Validate semver tag
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check tag format
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Tag '$tag' is not a semver tag (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease)"
+            exit 1
+          fi
+          echo "Tag '$tag' is valid semver."
+
+  # ---------------------------------------------------------------------------
+  # Tagged release: GitHub Release with generated notes and all OS artifacts.
+  # Prerelease automatically when the tag has a pre-release suffix.
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, package, validate-tag]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: List artifacts
+        run: ls -lh artifacts
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true

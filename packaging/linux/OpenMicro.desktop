@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OpenMicro
+Comment=USB microscope capture, measurement, board scan and focus stacking
+Exec=openmicro
+Icon=openmicro
+Terminal=false
+Categories=Graphics;Science;Utility;
+StartupNotify=true
