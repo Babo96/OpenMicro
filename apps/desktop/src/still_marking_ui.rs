@@ -16,8 +16,8 @@ use om_annotate::AnnotationKind;
 
 use crate::icons::{self, Icon};
 use crate::marking::{
-    annotation_bounds, ink_color, segment_readout, snap_trace_point, trace_ink_hex, CanvasPending,
-    Tool, TraceSnap, ACCENT, TRACE_PALETTE, TRACE_PALETTE_NAMES,
+    annotation_bounds, ink_color, paint_trace_vertex_handles, segment_readout, snap_trace_point,
+    trace_ink_hex, CanvasPending, Tool, TraceSnap, ACCENT, TRACE_PALETTE, TRACE_PALETTE_NAMES,
 };
 use crate::marking_canvas::paint_readout_chip;
 use crate::still_marking::{StillMarkup, StillTransform};
@@ -145,7 +145,7 @@ pub fn layers_panel_geom(canvas: Rect, trace_armed: bool) -> Rect {
 pub fn editor_geom(canvas: Rect) -> Rect {
     Rect::from_min_size(
         pos2(canvas.left() + 12.0, canvas.top() + 12.0),
-        vec2(300.0_f32.min((canvas.width() - 24.0).max(160.0)), 144.0),
+        vec2(300.0_f32.min((canvas.width() - 24.0).max(160.0)), 176.0),
     )
 }
 
@@ -233,6 +233,33 @@ pub fn canvas_input(
         }
     }
 
+    // Select mode: dragging a vertex of the selected editable trace moves
+    // that point and consumes the drag so the viewer does not pan.
+    if markup.tool == Tool::Select && markup.text_entry.is_none() {
+        if response.drag_started_by(PointerButton::Primary) && !over_ui {
+            if let Some(pos) = response.interact_pointer_pos() {
+                if tr.img_rect().contains(pos) {
+                    if let Some(i) =
+                        markup.trace_vertex_at_screen(pos, |p| tr.full_to_screen(p), 10.0)
+                    {
+                        markup.trace_drag_start(i);
+                    }
+                }
+            }
+        }
+        if response.dragged_by(PointerButton::Primary) && markup.trace_drag.is_some() {
+            out.drag_consumed = true;
+            if let Some(pos) = response.interact_pointer_pos() {
+                let p = tr.screen_to_full_clamped(pos);
+                markup.trace_drag_update(p);
+            }
+        }
+        if response.drag_stopped_by(PointerButton::Primary) && markup.trace_drag.is_some() {
+            markup.trace_drag_finish();
+            out.drag_consumed = true;
+        }
+    }
+
     if response.double_clicked() {
         if markup.tool == Tool::Trace {
             // Finishes the open path (never fit-views, never adds a duplicate
@@ -273,8 +300,15 @@ pub fn canvas_input(
                 let p = tr.screen_to_full_clamped(pos);
                 match markup.tool {
                     Tool::Select => {
-                        let tol = tr.screen_len_to_full(10.0).max(0.01);
-                        markup.click_select(p, tol);
+                        // A click on a vertex of the selected editable trace
+                        // selects that point and keeps the selection; any
+                        // other click clears the vertex and does the normal
+                        // body hit-test / selection clear.
+                        if !markup.pick_selected_trace_vertex(pos, |q| tr.full_to_screen(q), 10.0)
+                        {
+                            let tol = tr.screen_len_to_full(10.0).max(0.01);
+                            markup.click_select(p, tol);
+                        }
                     }
                     Tool::Callout => {
                         markup.add_callout_at(p, tr.screen_scale());
@@ -514,6 +548,24 @@ pub fn paint_annotations(painter: &Painter, tr: &StillTransform, markup: &StillM
                     painter.circle_filled(tr.full_to_screen(*p), 2.5, ink);
                 }
             }
+        }
+    }
+
+    // Vertex edit handles for the selected editable Trace (Select tool).
+    if markup.tool == Tool::Select {
+        if let Some((id, points)) = markup.selected_editable_trace() {
+            let ink = markup
+                .doc
+                .annotation(id)
+                .map(ink_color)
+                .unwrap_or(ACCENT);
+            paint_trace_vertex_handles(
+                painter,
+                &points,
+                |p| tr.full_to_screen(p),
+                markup.selected_trace_vertex,
+                ink,
+            );
         }
     }
 }
@@ -1165,6 +1217,8 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
     let mut apply = false;
     let mut delete = false;
     let mut picked_color: Option<[u8; 3]> = None;
+    let mut trim_start = false;
+    let mut trim_end = false;
     let is_callout = matches!(ann.kind, AnnotationKind::Callout { .. });
     let supports_text = ann.kind.supports_text();
     let is_trace = matches!(ann.kind, AnnotationKind::Trace { .. });
@@ -1190,9 +1244,12 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
                         };
                         ui.label(RichText::new(title).size(10.5).strong().color(CANVAS_TEXT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if small_text_button(ui, p, "Delete", "Delete selected mark (Del)")
-                                .clicked()
-                            {
+                            let del_tip = if is_trace && markup.selected_trace_vertex.is_some() {
+                                "Remove selected point (Del)"
+                            } else {
+                                "Delete selected mark (Del)"
+                            };
+                            if small_text_button(ui, p, "Delete", del_tip).clicked() {
                                 delete = true;
                             }
                         });
@@ -1231,6 +1288,80 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
                                 }
                             }
                         });
+                        ui.add_space(4.0);
+                        let points_len = match &ann.kind {
+                            AnnotationKind::Trace { points } => points.len(),
+                            _ => 0,
+                        };
+                        let locked = markup
+                            .doc
+                            .layer(ann.layer_id)
+                            .map(|l| l.locked)
+                            .unwrap_or(false);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 0.0);
+                            ui.label(
+                                RichText::new(format!("Points: {points_len}"))
+                                    .size(10.0)
+                                    .color(p.text_dim),
+                            );
+                            ui.add_space(4.0);
+                            let start_tip = if points_len <= 2 {
+                                "Remove the first point (trim trace start; removes a 2-point trace)"
+                            } else {
+                                "Remove the first point (trim trace start)"
+                            };
+                            let end_tip = if points_len <= 2 {
+                                "Remove the last point (trim trace end; removes a 2-point trace)"
+                            } else {
+                                "Remove the last point (trim trace end)"
+                            };
+                            let start_btn = ui
+                                .add_enabled(
+                                    !locked,
+                                    Button::new(RichText::new("− Start").size(10.0).color(p.text_dim))
+                                        .fill(p.raised)
+                                        .stroke(Stroke::new(1.0, p.line_soft))
+                                        .corner_radius(5)
+                                        .min_size(vec2(0.0, 20.0)),
+                                )
+                                .on_hover_text(start_tip)
+                                .on_disabled_hover_text("Layer is locked");
+                            if start_btn.clicked() {
+                                trim_start = true;
+                            }
+                            let end_btn = ui
+                                .add_enabled(
+                                    !locked,
+                                    Button::new(RichText::new("− End").size(10.0).color(p.text_dim))
+                                        .fill(p.raised)
+                                        .stroke(Stroke::new(1.0, p.line_soft))
+                                        .corner_radius(5)
+                                        .min_size(vec2(0.0, 20.0)),
+                                )
+                                .on_hover_text(end_tip)
+                                .on_disabled_hover_text("Layer is locked");
+                            if end_btn.clicked() {
+                                trim_end = true;
+                            }
+                        });
+                        if let Some(v) = markup.selected_trace_vertex {
+                            if v < points_len {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Point {} of {points_len} selected · Delete removes it",
+                                        v + 1
+                                    ))
+                                    .size(9.5)
+                                    .color(p.text_dim),
+                                );
+                            }
+                        }
+                        ui.label(
+                            RichText::new("Drag any point on the canvas to move it")
+                                .size(9.5)
+                                .color(p.text_faint),
+                        );
                         ui.add_space(2.0);
                     }
                     if supports_text {
@@ -1279,7 +1410,11 @@ pub fn ui_selection_editor(ui: &mut Ui, p: &Palette, canvas: Rect, markup: &mut 
     if let Some(rgb) = picked_color {
         markup.recolor_selected(rgb);
     }
-    if delete {
+    if trim_start {
+        markup.trim_selected_trace_start();
+    } else if trim_end {
+        markup.trim_selected_trace_end();
+    } else if delete {
         markup.delete_selected();
     } else if apply {
         markup.apply_edit_buffers();

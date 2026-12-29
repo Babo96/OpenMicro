@@ -29,9 +29,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::{boards_dir_in, BoardSideView};
 use crate::marking::{
-    default_callout_offset, finish_trace, hit_annotation, next_trace_color, trace_click,
-    trace_endpoint_at, trace_hud_color, undo_trace_point, CanvasPending, TextEntry, Tool,
-    TraceClickOutcome, TraceEndpointHit, TraceFinish, TraceUiState,
+    default_callout_offset, finish_trace, hit_annotation, next_trace_color,
+    remove_trace_vertex_points, trace_click, trace_editable, trace_endpoint_at, trace_hud_color,
+    trace_points_of, trace_vertex_pick, trim_trace_points, undo_trace_point, CanvasPending,
+    TextEntry, Tool, TraceClickOutcome, TraceEndpointHit, TraceFinish, TraceUiState,
+    TraceVertexDrag,
 };
 
 /// Version written into board markup sidecars.
@@ -459,6 +461,10 @@ pub struct StillMarkup {
     pub doc: AnnotationDocument,
     pub tool: Tool,
     pub selected: Option<u64>,
+    /// Index of the selected vertex of the selected editable Trace (Select tool).
+    pub selected_trace_vertex: Option<usize>,
+    /// In-progress vertex drag on the selected editable Trace.
+    pub trace_drag: Option<TraceVertexDrag>,
     pub pending: CanvasPending,
     pub text_entry: Option<TextEntry>,
     /// Set when the doc changed and the sidecar has not been saved yet.
@@ -495,6 +501,8 @@ impl StillMarkup {
             doc,
             tool: Tool::Select,
             selected: None,
+            selected_trace_vertex: None,
+            trace_drag: None,
             pending: CanvasPending::None,
             text_entry: None,
             dirty: false,
@@ -531,21 +539,31 @@ impl StillMarkup {
             return;
         }
         self.commit_text_entry();
+        let changed_tool = self.tool != tool;
         self.tool = tool;
         self.pending = CanvasPending::None;
         self.trace_hover = None;
         if tool != Tool::Trace {
             self.trace.swatch_open = false;
         }
+        if changed_tool || tool != Tool::Select {
+            self.selected_trace_vertex = None;
+            self.trace_drag = None;
+        }
     }
 
     /// Esc: close the swatch popover first, then discard an open Trace path
-    /// (staying armed); otherwise commit an open label / cancel a pending
-    /// gesture / return to Select, then deselect. Returns `true` when
-    /// something was cancelled.
+    /// (staying armed); otherwise clear a selected trace vertex, commit an
+    /// open label / cancel a pending gesture / return to Select, then
+    /// deselect. Returns `true` when something was cancelled.
     pub fn escape(&mut self) -> bool {
         if self.trace.swatch_open {
             self.trace.swatch_open = false;
+            return true;
+        }
+        if self.trace_drag.is_some() {
+            // End a vertex drag in place (the checkpoint already exists).
+            self.trace_drag = None;
             return true;
         }
         if self.matches_open_trace() {
@@ -561,6 +579,10 @@ impl StillMarkup {
         }
         if !matches!(self.pending, CanvasPending::None) {
             self.pending = CanvasPending::None;
+            return true;
+        }
+        if self.tool == Tool::Select && self.selected_trace_vertex.is_some() {
+            self.selected_trace_vertex = None;
             return true;
         }
         if self.tool != Tool::Select {
@@ -626,18 +648,44 @@ impl StillMarkup {
     pub fn select(&mut self, id: u64) {
         self.selected = Some(id);
         self.edit_for = None;
+        self.selected_trace_vertex = None;
+        self.trace_drag = None;
     }
 
     pub fn clear_selection(&mut self) {
         self.selected = None;
         self.edit_for = None;
+        self.selected_trace_vertex = None;
+        self.trace_drag = None;
     }
 
     /// Drop stale ids after undo/redo/removal so the UI never points at ghosts.
+    /// Also clears the selected trace vertex / drag when the selection is no
+    /// longer an editable Trace or the vertex index is out of range.
     pub fn validate_selection(&mut self) {
         if let Some(id) = self.selected {
             if self.doc.annotation(id).is_none() {
                 self.selected = None;
+            }
+        }
+        if let Some(id) = self.selected {
+            if !trace_editable(&self.doc, id) {
+                self.selected_trace_vertex = None;
+            } else if let Some(v) = self.selected_trace_vertex {
+                let len = trace_points_of(&self.doc, id).map(|p| p.len()).unwrap_or(0);
+                if v >= len {
+                    self.selected_trace_vertex = None;
+                }
+            }
+        } else {
+            self.selected_trace_vertex = None;
+        }
+        if let Some(drag) = &self.trace_drag {
+            let alive = trace_editable(&self.doc, drag.id)
+                && drag.index < drag.current.len()
+                && self.selected == Some(drag.id);
+            if !alive {
+                self.trace_drag = None;
             }
         }
         if let Some(e) = &self.text_entry {
@@ -654,10 +702,20 @@ impl StillMarkup {
 
     /// Delete the selected annotation with undo support. While a Trace path is
     /// open, Delete/Backspace pops its last vertex instead and never deletes a
-    /// prior selection.
+    /// prior selection. With a trace vertex selected, Delete removes just that
+    /// vertex (removing the whole trace when fewer than two points remain).
     pub fn delete_selected(&mut self) -> bool {
         if self.matches_open_trace() {
             return self.undo_trace_point();
+        }
+        if self.selected.is_some() && self.selected_trace_vertex.is_some() {
+            if self.remove_selected_trace_vertex() {
+                return true;
+            }
+            // Vertex unavailable (e.g. locked layer): first press clears the
+            // vertex selection without deleting the trace.
+            self.selected_trace_vertex = None;
+            return true;
         }
         let Some(id) = self.selected.take() else {
             return false;
@@ -679,6 +737,8 @@ impl StillMarkup {
             return self.undo_trace_point();
         }
         self.text_entry = None;
+        self.selected_trace_vertex = None;
+        self.trace_drag = None;
         if self.doc.undo() {
             self.validate_selection();
             self.touch();
@@ -694,6 +754,8 @@ impl StillMarkup {
             return false;
         }
         self.text_entry = None;
+        self.selected_trace_vertex = None;
+        self.trace_drag = None;
         if self.doc.redo() {
             self.validate_selection();
             self.touch();
@@ -709,8 +771,7 @@ impl StillMarkup {
     pub fn add_callout_at(&mut self, p: [f32; 2], screen_scale: f32) -> u64 {
         let offset = default_callout_offset(screen_scale);
         let id = self.doc.add_callout(p, "", offset);
-        self.selected = Some(id);
-        self.edit_for = None;
+        self.select(id);
         self.text_entry = Some(TextEntry {
             annotation_id: id,
             buffer: String::new(),
@@ -724,8 +785,7 @@ impl StillMarkup {
     /// `T`: place a text label and open its inline editor.
     pub fn add_text_at(&mut self, p: [f32; 2]) -> u64 {
         let id = self.doc.add_text(p, "");
-        self.selected = Some(id);
-        self.edit_for = None;
+        self.select(id);
         self.text_entry = Some(TextEntry {
             annotation_id: id,
             buffer: String::new(),
@@ -739,8 +799,7 @@ impl StillMarkup {
     /// `P`: drop a pin.
     pub fn add_pin_at(&mut self, p: [f32; 2]) -> u64 {
         let id = self.doc.add_pin(p);
-        self.selected = Some(id);
-        self.edit_for = None;
+        self.select(id);
         self.touch();
         id
     }
@@ -781,7 +840,7 @@ impl StillMarkup {
         };
         self.tool = Tool::Select;
         self.pending = CanvasPending::None;
-        self.selected = Some(id);
+        self.select(id);
         self.open_text_entry(id, false);
         true
     }
@@ -831,8 +890,7 @@ impl StillMarkup {
                 let h = (current[1] - start[1]).abs();
                 if w >= min_size && h >= min_size {
                     let id = self.doc.add_highlight_rect([x, y, w, h]);
-                    self.selected = Some(id);
-                    self.edit_for = None;
+                    self.select(id);
                     true
                 } else {
                     false
@@ -843,8 +901,7 @@ impl StillMarkup {
                 let dy = current[1] - start[1];
                 if (dx * dx + dy * dy).sqrt() >= min_size {
                     let id = self.doc.add_arrow(start, current);
-                    self.selected = Some(id);
-                    self.edit_for = None;
+                    self.select(id);
                     true
                 } else {
                     false
@@ -958,8 +1015,7 @@ impl StillMarkup {
             TraceFinish::None => None,
             TraceFinish::New { points, color } => {
                 let id = self.doc.add_trace_with_color(points, color);
-                self.selected = Some(id);
-                self.edit_for = None;
+                self.select(id);
                 self.adopt_trace_layer_source();
                 self.touch();
                 Some(id)
@@ -969,8 +1025,7 @@ impl StillMarkup {
                     self.touch();
                 }
                 if self.doc.annotation(id).is_some() {
-                    self.selected = Some(id);
-                    self.edit_for = None;
+                    self.select(id);
                     Some(id)
                 } else {
                     None
@@ -985,8 +1040,7 @@ impl StillMarkup {
         self.sync_trace_layer();
         let color = self.trace.next_color;
         let id = self.doc.add_trace_with_color(points, color);
-        self.selected = Some(id);
-        self.edit_for = None;
+        self.select(id);
         self.trace.next_color = next_trace_color(color);
         self.adopt_trace_layer_source();
         self.touch();
@@ -1084,6 +1138,193 @@ impl StillMarkup {
         } else {
             false
         }
+    }
+
+    // -------------------------------------------------------------- trace edit
+
+    /// `(id, points)` of the selected annotation when it is an editable Trace
+    /// (exists, visible + unlocked layer), else `None`.
+    pub fn selected_editable_trace(&self) -> Option<(u64, Vec<[f32; 2]>)> {
+        let id = self.selected?;
+        if !trace_editable(&self.doc, id) {
+            return None;
+        }
+        Some((id, trace_points_of(&self.doc, id)?))
+    }
+
+    /// Nearest vertex of the selected editable trace within `tol_px` screen
+    /// points of `screen_pos`.
+    pub fn trace_vertex_at_screen<F: Fn([f32; 2]) -> Pos2>(
+        &self,
+        screen_pos: Pos2,
+        to_screen: F,
+        tol_px: f32,
+    ) -> Option<usize> {
+        let (_, points) = self.selected_editable_trace()?;
+        trace_vertex_pick(&points, screen_pos, to_screen, tol_px)
+    }
+
+    /// Select-mode vertex click: hit → remember the vertex and return `true`;
+    /// otherwise clear the vertex selection and return `false`.
+    pub fn pick_selected_trace_vertex<F: Fn([f32; 2]) -> Pos2>(
+        &mut self,
+        screen_pos: Pos2,
+        to_screen: F,
+        tol_px: f32,
+    ) -> bool {
+        match self.trace_vertex_at_screen(screen_pos, to_screen, tol_px) {
+            Some(i) => {
+                self.selected_trace_vertex = Some(i);
+                true
+            }
+            None => {
+                self.selected_trace_vertex = None;
+                false
+            }
+        }
+    }
+
+    /// Start an interactive vertex drag on the selected editable trace.
+    pub fn trace_drag_start(&mut self, index: usize) -> bool {
+        let Some((id, points)) = self.selected_editable_trace() else {
+            return false;
+        };
+        if index >= points.len() {
+            return false;
+        }
+        self.selected_trace_vertex = Some(index);
+        self.trace_drag = Some(TraceVertexDrag {
+            id,
+            index,
+            original: points.clone(),
+            current: points,
+            checkpointed: false,
+            moved: false,
+        });
+        true
+    }
+
+    /// Move the dragged vertex to `p` (full-image px, clamped by the caller).
+    /// First actual movement pushes ONE undo checkpoint then updates the
+    /// document live every frame without extra undo snapshots. Returns `true`
+    /// when the vertex position changed.
+    pub fn trace_drag_update(&mut self, p: [f32; 2]) -> bool {
+        let Some(drag) = self.trace_drag.as_ref() else {
+            return false;
+        };
+        if drag.index >= drag.current.len() || drag.current[drag.index] == p {
+            return false;
+        }
+        let id = drag.id;
+        let index = drag.index;
+        let first = !drag.checkpointed;
+        let mut current = drag.current.clone();
+        current[index] = p;
+        if first {
+            self.doc.checkpoint();
+        }
+        if let Some(d) = self.trace_drag.as_mut() {
+            d.current = current.clone();
+            d.checkpointed = true;
+            d.moved = true;
+        }
+        self.doc.update_trace_points_live(id, current);
+        true
+    }
+
+    /// End the active vertex drag. When the vertex moved the sidecar is
+    /// marked dirty (one save), the document already holds the final points
+    /// and one undo snapshot restores the pre-drag points. Selection and the
+    /// selected vertex stay. Returns `true` when the drag moved a vertex.
+    pub fn trace_drag_finish(&mut self) -> bool {
+        let Some(drag) = self.trace_drag.take() else {
+            return false;
+        };
+        if drag.moved && drag.checkpointed {
+            self.touch();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove the selected vertex from the selected editable trace. One undo
+    /// snapshot: `update_trace_points` when >= 2 points remain (keeps
+    /// selection, clears the vertex index), else removes the whole trace and
+    /// clears selection. Marks the sidecar dirty.
+    pub fn remove_selected_trace_vertex(&mut self) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        let Some(index) = self.selected_trace_vertex else {
+            return false;
+        };
+        if !trace_editable(&self.doc, id) {
+            return false;
+        }
+        let Some(points) = trace_points_of(&self.doc, id) else {
+            return false;
+        };
+        if index >= points.len() {
+            return false;
+        }
+        let new_points = remove_trace_vertex_points(&points, index);
+        self.selected_trace_vertex = None;
+        self.trace_drag = None;
+        let changed = if new_points.len() >= 2 {
+            self.doc.update_trace_points(id, new_points)
+        } else {
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+            self.edit_for = None;
+            self.doc.remove_annotation(id)
+        };
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
+    fn trim_selected_trace(&mut self, trim_start: bool) -> bool {
+        let Some(id) = self.selected else {
+            return false;
+        };
+        if !trace_editable(&self.doc, id) {
+            return false;
+        }
+        let Some(points) = trace_points_of(&self.doc, id) else {
+            return false;
+        };
+        if points.is_empty() {
+            return false;
+        }
+        let new_points = trim_trace_points(&points, trim_start);
+        self.selected_trace_vertex = None;
+        self.trace_drag = None;
+        let changed = if new_points.len() >= 2 {
+            self.doc.update_trace_points(id, new_points)
+        } else {
+            if self.selected == Some(id) {
+                self.selected = None;
+            }
+            self.edit_for = None;
+            self.doc.remove_annotation(id)
+        };
+        if changed {
+            self.touch();
+        }
+        changed
+    }
+
+    /// "− Start": drop the first point of the selected editable trace.
+    pub fn trim_selected_trace_start(&mut self) -> bool {
+        self.trim_selected_trace(true)
+    }
+
+    /// "− End": drop the last point of the selected editable trace.
+    pub fn trim_selected_trace_end(&mut self) -> bool {
+        self.trim_selected_trace(false)
     }
 
     // ---------------------------------------------------------- selected editing
@@ -1204,6 +1445,7 @@ impl StillMarkup {
 
     pub fn set_layer_locked(&mut self, id: u64, locked: bool) -> bool {
         if self.doc.set_layer_locked(id, locked) {
+            self.validate_selection();
             self.touch();
             true
         } else {
@@ -2228,5 +2470,329 @@ mod tests {
         assert!(!n.success);
         assert!(n.detail.contains("not ready"), "{:?}", n.detail);
         assert_eq!(m.doc.annotation_count(), 0);
+    }
+
+    // ------------------------------------------------------ still trace edit tests
+
+    fn still_points(m: &StillMarkup, id: u64) -> Vec<[f32; 2]> {
+        match &m.doc.annotation(id).expect("annotation").kind {
+            AnnotationKind::Trace { points } => points.clone(),
+            other => panic!("not a trace: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn still_trace_vertex_pick_uses_screen_tolerance_at_zoom_and_pan() {
+        // 4000x2000 full image, 1800x900 preview, zoom 4 with pan.
+        let tr = StillTransform::new(
+            canvas(),
+            vec2(33.5, -21.25),
+            [1800, 900],
+            [4000, 2000],
+            4.0,
+        );
+        let points = vec![[1000.0, 500.0], [2000.0, 1000.0], [3000.0, 1500.0]];
+        let to_screen = |p: [f32; 2]| tr.full_to_screen(p);
+        let s1 = tr.full_to_screen(points[1]);
+        // 8 screen points away → hit (independent of zoom).
+        assert_eq!(
+            trace_vertex_pick(&points, s1 + vec2(8.0, 0.0), to_screen, 10.0),
+            Some(1)
+        );
+        // 12 screen points away → miss even though that's only ~13 full px.
+        assert_eq!(
+            trace_vertex_pick(&points, s1 + vec2(12.0, 0.0), to_screen, 10.0),
+            None
+        );
+        // Tie between vertices picks the lower index.
+        let s0 = tr.full_to_screen(points[0]);
+        let mid = s0 + (s1 - s0) * 0.5;
+        assert_eq!(trace_vertex_pick(&points, mid, to_screen, 1e6), Some(0));
+
+        // State helper uses the selected editable trace only.
+        let mut m = StillMarkup::new();
+        let id = m.doc.add_trace(points.clone());
+        m.select(id);
+        assert_eq!(
+            m.trace_vertex_at_screen(s1, to_screen, 10.0),
+            Some(1)
+        );
+        assert!(m.pick_selected_trace_vertex(s1, to_screen, 10.0));
+        assert_eq!(m.selected_trace_vertex, Some(1));
+        assert_eq!(m.selected, Some(id));
+        // Clicking away clears the vertex, not the selection (pick only).
+        assert!(!m.pick_selected_trace_vertex(s1 + vec2(80.0, 80.0), to_screen, 10.0));
+        assert_eq!(m.selected_trace_vertex, None);
+        assert_eq!(m.selected, Some(id));
+        // Not selected → no vertex pick.
+        let other = m.doc.add_trace(vec![[0.0, 0.0], [5.0, 5.0]]);
+        m.select(other);
+        assert_eq!(m.trace_vertex_at_screen(s1, to_screen, 10.0), None);
+    }
+
+    #[test]
+    fn still_trace_drag_updates_full_coords_single_undo_and_persists() {
+        let tmp = TempDir::new("trace_drag");
+        let img = tmp.path.join("still.png");
+        write_dummy_png(&img);
+
+        let tr = StillTransform::new(
+            canvas(),
+            vec2(12.0, -8.0),
+            [200, 100],
+            [1000, 500],
+            2.0,
+        );
+        let to_screen = |p: [f32; 2]| tr.full_to_screen(p);
+
+        let mut m = StillMarkup::new();
+        // Manual trace via the Trace tool path.
+        m.set_tool(Tool::Trace);
+        let a = tr.screen_to_full_clamped(pos2(canvas().center().x - 60.0, canvas().center().y));
+        let b = tr.screen_to_full_clamped(pos2(canvas().center().x, canvas().center().y));
+        let c = tr.screen_to_full_clamped(pos2(canvas().center().x + 60.0, canvas().center().y + 20.0));
+        m.pending = CanvasPending::PathOpen {
+            points: vec![a, b],
+            color: palette::MINT,
+            continue_id: None,
+        };
+        let _ = m.trace_click_path(c, 0.01, tr.full_dims, true, false);
+        let id = m.finish_trace_path().expect("manual trace");
+        assert_eq!(m.selected, Some(id));
+        let original = still_points(&m, id);
+        assert_eq!(original.len(), 3);
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::MINT);
+
+        // Switch to Select; drag vertex 1 to a new full-image point.
+        m.set_tool(Tool::Select);
+        m.select(id);
+        assert_eq!(m.selected_trace_vertex, None);
+        let s1 = to_screen(original[1]);
+        assert_eq!(m.trace_vertex_at_screen(s1 + vec2(5.0, 0.0), to_screen, 10.0), Some(1));
+        assert!(m.trace_drag_start(1));
+        assert_eq!(m.selected_trace_vertex, Some(1));
+        let depth = m.doc.undo_depth();
+        m.dirty = false;
+
+        let target_screen = s1 + vec2(30.0, 18.0);
+        let target_full = tr.screen_to_full_clamped(target_screen);
+        assert!(m.trace_drag_update(target_full));
+        assert_eq!(m.doc.undo_depth(), depth + 1, "one checkpoint");
+        assert_eq!(still_points(&m, id)[1], target_full, "full coords");
+        assert!(!m.dirty, "no sidecar touch until release");
+        // More moves update live without extra undo entries.
+        let target2_screen = s1 + vec2(40.0, 24.0);
+        let target2_full = tr.screen_to_full_clamped(target2_screen);
+        assert!(m.trace_drag_update(target2_full));
+        assert_eq!(m.doc.undo_depth(), depth + 1);
+        assert_eq!(still_points(&m, id)[1], target2_full);
+        // Finish: clears drag, touches dirty once (sidecar save requested).
+        assert!(m.trace_drag_finish());
+        assert!(m.trace_drag.is_none());
+        assert!(m.dirty, "touch schedules sidecar save");
+        assert_eq!(m.selected, Some(id));
+        assert_eq!(m.selected_trace_vertex, Some(1));
+        assert_eq!(m.doc.undo_depth(), depth + 1);
+        let dragged = still_points(&m, id);
+
+        // Persist and reload: moved points are in the sidecar.
+        save_image_markup(&img, &m).unwrap();
+        let loaded = load_image_markup(&img);
+        assert_eq!(still_points(&loaded, id), dragged);
+
+        // Undo restores original, redo restores dragged.
+        assert!(m.undo());
+        assert_eq!(still_points(&m, id), original);
+        assert_eq!(m.selected_trace_vertex, None);
+        assert!(m.redo());
+        assert_eq!(still_points(&m, id), dragged);
+
+        // No-movement drag pushes nothing.
+        let depth_now = m.doc.undo_depth();
+        assert!(m.trace_drag_start(0));
+        assert!(!m.trace_drag_finish());
+        assert_eq!(m.doc.undo_depth(), depth_now);
+
+        // Select/clear/validate/escape clear the vertex; tool change clears both.
+        m.select(id);
+        m.selected_trace_vertex = Some(2);
+        assert!(m.escape());
+        assert_eq!(m.selected_trace_vertex, None);
+        assert_eq!(m.selected, Some(id), "first Esc only clears the vertex");
+        m.selected_trace_vertex = Some(2);
+        m.set_tool(Tool::Trace);
+        assert_eq!(m.selected_trace_vertex, None);
+        m.set_tool(Tool::Select);
+        m.select(id);
+        m.selected_trace_vertex = Some(2);
+        m.clear_selection();
+        assert_eq!(m.selected_trace_vertex, None);
+        m.select(id);
+        m.selected_trace_vertex = Some(2);
+        m.undo();
+        assert_eq!(m.selected_trace_vertex, None);
+        m.redo();
+        m.select(id);
+        assert_eq!(m.selected_trace_vertex, None);
+    }
+
+    #[test]
+    fn still_trace_trim_delete_vertex_locked_and_auto() {
+        let tmp = TempDir::new("trace_trim");
+        let img = tmp.path.join("trim.png");
+        write_dummy_png(&img);
+
+        let mut m = StillMarkup::new();
+        let id = m.doc.add_trace(vec![
+            [0.0, 0.0],
+            [100.0, 0.0],
+            [200.0, 0.0],
+            [300.0, 0.0],
+        ]);
+        let layer = m.doc.annotation(id).unwrap().layer_id;
+        m.select(id);
+        m.dirty = false;
+
+        // Trim end: one undo, keeps selection, clears vertex, marks dirty.
+        m.selected_trace_vertex = Some(1);
+        let depth = m.doc.undo_depth();
+        assert!(m.trim_selected_trace_end());
+        assert_eq!(m.doc.undo_depth(), depth + 1);
+        assert_eq!(still_points(&m, id), vec![[0.0, 0.0], [100.0, 0.0], [200.0, 0.0]]);
+        assert_eq!(m.selected, Some(id));
+        assert_eq!(m.selected_trace_vertex, None);
+        assert!(m.dirty);
+        // Trim start after undo.
+        assert!(m.undo());
+        m.select(id);
+        assert!(m.trim_selected_trace_start());
+        assert_eq!(still_points(&m, id), vec![[100.0, 0.0], [200.0, 0.0], [300.0, 0.0]]);
+        assert!(m.undo());
+
+        // Remove interior vertex via Delete (selected vertex priority).
+        m.select(id);
+        m.selected_trace_vertex = Some(2);
+        m.dirty = false;
+        assert!(m.delete_selected());
+        assert_eq!(still_points(&m, id), vec![[0.0, 0.0], [100.0, 0.0], [300.0, 0.0]]);
+        assert_eq!(m.selected, Some(id));
+        assert_eq!(m.selected_trace_vertex, None);
+        assert!(m.dirty);
+        assert!(m.undo());
+
+        // Delete without a vertex removes the whole trace; undo restores.
+        m.select(id);
+        m.selected_trace_vertex = None;
+        assert!(m.delete_selected());
+        assert!(m.doc.annotation(id).is_none());
+        assert_eq!(m.selected, None);
+        assert!(m.undo());
+        assert_eq!(still_points(&m, id).len(), 4);
+        m.select(id);
+
+        // Delete/undo while a Trace path is open still pops path vertices.
+        m.set_tool(Tool::Trace);
+        m.pending = CanvasPending::PathOpen {
+            points: vec![[1.0, 1.0], [2.0, 2.0]],
+            color: palette::SILKSCREEN,
+            continue_id: None,
+        };
+        assert!(m.delete_selected());
+        assert_eq!(
+            m.pending,
+            CanvasPending::PathOpen {
+                points: vec![[1.0, 1.0]],
+                color: palette::SILKSCREEN,
+                continue_id: None,
+            }
+        );
+        assert!(m.doc.annotation(id).is_some());
+        m.pending = CanvasPending::None;
+        m.set_tool(Tool::Select);
+
+        // Trim a 2-point trace removes the whole trace (one undo).
+        let id2 = m.doc.add_trace(vec![[0.0, 0.0], [10.0, 0.0]]);
+        m.select(id2);
+        let d2 = m.doc.undo_depth();
+        assert!(m.trim_selected_trace_start());
+        assert!(m.doc.annotation(id2).is_none());
+        assert_eq!(m.selected, None);
+        assert_eq!(m.doc.undo_depth(), d2 + 1);
+        assert!(m.undo());
+        assert_eq!(still_points(&m, id2), vec![[0.0, 0.0], [10.0, 0.0]]);
+
+        // Remove vertex from a 2-point trace also deletes the trace.
+        m.select(id2);
+        m.selected_trace_vertex = Some(1);
+        assert!(m.delete_selected());
+        assert!(m.doc.annotation(id2).is_none());
+        assert_eq!(m.selected, None);
+        assert!(m.undo());
+
+        // Auto-detected trace is editable and keeps its colour.
+        m.sync_trace_layer();
+        m.pick_trace_color(palette::CORAL);
+        let auto_id = m.add_auto_trace(vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0]]);
+        assert_eq!(m.doc.annotation(auto_id).unwrap().color, palette::CORAL);
+        m.select(auto_id);
+        let da = m.doc.undo_depth();
+        assert!(m.trim_selected_trace_end());
+        assert_eq!(still_points(&m, auto_id).len(), 3);
+        assert_eq!(m.doc.undo_depth(), da + 1);
+        assert_eq!(m.doc.annotation(auto_id).unwrap().color, palette::CORAL);
+        // Drag also preserves colour and saves one snapshot.
+        m.select(auto_id);
+        m.dirty = false;
+        assert!(m.trace_drag_start(1));
+        let dd = m.doc.undo_depth();
+        assert!(m.trace_drag_update([12.5, 7.5]));
+        assert!(m.trace_drag_update([15.0, 9.0]));
+        assert!(m.trace_drag_finish());
+        assert_eq!(m.doc.undo_depth(), dd + 1);
+        assert_eq!(still_points(&m, auto_id)[1], [15.0, 9.0]);
+        assert_eq!(m.doc.annotation(auto_id).unwrap().color, palette::CORAL);
+        assert!(m.dirty);
+
+        // Persist trim/drag to sidecar.
+        save_image_markup(&img, &m).unwrap();
+        let loaded = load_image_markup(&img);
+        assert_eq!(still_points(&loaded, auto_id), still_points(&m, auto_id));
+
+        // Locked layer: no handles/pick, trim/remove/drag rejected, validate clears.
+        assert!(m.set_layer_locked(layer, true));
+        m.select(id);
+        m.selected_trace_vertex = Some(1);
+        assert!(m.selected_editable_trace().is_none());
+        assert!(!m.trim_selected_trace_start());
+        assert!(!m.trim_selected_trace_end());
+        assert!(!m.remove_selected_trace_vertex());
+        assert!(!m.trace_drag_start(0));
+        assert_eq!(
+            m.trace_vertex_at_screen(pos2(0.0, 0.0), |p| pos2(p[0], p[1]), 1e6),
+            None
+        );
+        let before = still_points(&m, id);
+        // Stale forced vertex: Delete clears the vertex without editing.
+        assert!(m.delete_selected());
+        assert_eq!(m.selected_trace_vertex, None);
+        assert_eq!(still_points(&m, id), before);
+        assert!(m.doc.annotation(id).is_some());
+        // Locking the layer while a vertex is selected clears the vertex.
+        m.set_layer_locked(layer, false);
+        m.select(id);
+        m.selected_trace_vertex = Some(0);
+        assert!(m.set_layer_locked(layer, true));
+        assert_eq!(m.selected_trace_vertex, None);
+        assert!(m.doc.annotation(id).is_some());
+
+        // Hidden layer blocks editing and validate clears the vertex.
+        m.set_layer_locked(layer, false);
+        assert!(m.set_layer_visible(layer, false));
+        m.select(id);
+        m.selected_trace_vertex = Some(0);
+        m.validate_selection();
+        assert_eq!(m.selected_trace_vertex, None);
+        assert!(!m.trim_selected_trace_start());
+        assert!(m.doc.annotation(id).is_some());
     }
 }
