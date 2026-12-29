@@ -22,6 +22,9 @@
 //! - [`dock`]: bottom dock (Measurements, Markings, Layers, History, Processing, Histogram)
 //! - [`widgets`] / [`icons`]: shared custom widgets and vector icons
 
+// Release builds on Windows are GUI apps (no console window); debug builds keep the console for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod board_scan;
 mod board_scan_ui;
