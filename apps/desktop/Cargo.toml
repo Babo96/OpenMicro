@@ -14,6 +14,7 @@ om-ctrl.workspace = true
 om-image.workspace = true
 om-encode.workspace = true
 om-annotate.workspace = true
+om-trace.workspace = true
 om-measure.workspace = true
 om-stitch.workspace = true
 # `om-align` is a workspace member but not yet listed in

@@ -22,7 +22,7 @@ use crate::session::CameraSession;
 pub const ACCENT: Color32 = Color32::from_rgb(0xC9, 0xF2, 0x6B);
 
 /// Canvas tool. Shortcuts: V Select, N Callout, T Text, B Highlight, A Arrow,
-/// P Pin, G Trace, M Quick Caliper. `C` opens calibration (not a tool).
+/// P Pin, G Trace, D Auto trace, M Quick Caliper. `C` opens calibration (not a tool).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tool {
     #[default]
@@ -33,11 +33,12 @@ pub enum Tool {
     Arrow,
     Pin,
     Trace,
+    AutoTrace,
     QuickCaliper,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 9] = [
         Tool::Select,
         Tool::Callout,
         Tool::Text,
@@ -45,6 +46,7 @@ impl Tool {
         Tool::Arrow,
         Tool::Pin,
         Tool::Trace,
+        Tool::AutoTrace,
         Tool::QuickCaliper,
     ];
 
@@ -57,6 +59,7 @@ impl Tool {
             Tool::Arrow => "Arrow",
             Tool::Pin => "Pin",
             Tool::Trace => "Trace",
+            Tool::AutoTrace => "Auto trace",
             Tool::QuickCaliper => "Quick Caliper",
         }
     }
@@ -70,6 +73,7 @@ impl Tool {
             Tool::Arrow => "A",
             Tool::Pin => "P",
             Tool::Trace => "G",
+            Tool::AutoTrace => "D",
             Tool::QuickCaliper => "M",
         }
     }
@@ -89,6 +93,9 @@ impl Tool {
             Tool::Trace => {
                 "Trace: click points · Enter finish · Backspace undo point · Esc cancel · Shift = free angle"
             }
+            Tool::AutoTrace => {
+                "Auto trace: click a trace on a still image to detect its path · Esc cancels"
+            }
             Tool::QuickCaliper => {
                 "Quick Caliper: click two points · click again for the next · K pins · Esc cancels"
             }
@@ -103,6 +110,42 @@ impl Tool {
     pub fn uses_drag(self) -> bool {
         matches!(self, Tool::Highlight | Tool::Arrow)
     }
+}
+
+/// Why a live Auto trace click did not produce an annotation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveAutoTraceError {
+    /// The live view is not frozen: the user must freeze the frame first.
+    Unfrozen,
+    /// No displayed RGBA still frame is available yet.
+    NoFrame,
+    /// The detector rejected the click / image.
+    Detect(om_trace::DetectError),
+}
+
+/// Pure live Auto trace detection helper: enforces the freeze guard and the
+/// displayed RGBA frame requirement, clamps the click inside the frame and
+/// runs [`om_trace::detect_trace`]. `frame_rgba` is the displayed frame when it
+/// is RGBA8 (else `None`).
+pub fn detect_live_auto_trace(
+    frozen: bool,
+    frame_rgba: Option<(&[u8], u32, u32)>,
+    click: [f32; 2],
+) -> Result<om_trace::DetectedTrace, LiveAutoTraceError> {
+    if !frozen {
+        return Err(LiveAutoTraceError::Unfrozen);
+    }
+    let Some((rgba, width, height)) = frame_rgba else {
+        return Err(LiveAutoTraceError::NoFrame);
+    };
+    if width == 0 || height == 0 {
+        return Err(LiveAutoTraceError::Detect(om_trace::DetectError::EmptyImage));
+    }
+    let click = [
+        click[0].clamp(0.0, (width as f32 - 1e-3).max(0.0)),
+        click[1].clamp(0.0, (height as f32 - 1e-3).max(0.0)),
+    ];
+    om_trace::detect_trace(rgba, width, height, click).map_err(LiveAutoTraceError::Detect)
 }
 
 /// PCB path-tracing angle snapping mode (persists per viewer for the session).
@@ -1007,6 +1050,21 @@ impl MarkingState {
                 }
             }
         }
+    }
+
+    /// Add a detected trace polyline as a normal Trace annotation in one
+    /// undo step, using and advancing the shared trace colour palette.
+    pub fn add_auto_trace(&mut self, points: Vec<[f32; 2]>) -> Option<u64> {
+        if points.len() < 2 {
+            return None;
+        }
+        self.sync_trace_layer();
+        let color = self.trace.next_color;
+        let id = self.annotations.add_trace_with_color(points, color);
+        self.select_annotation(id);
+        self.trace.next_color = next_trace_color(color);
+        self.adopt_trace_layer_source();
+        Some(id)
     }
 
     /// Remove the last vertex of the open path (cancel when only the start
@@ -2572,5 +2630,127 @@ mod tests {
         assert!(s.escape());
         assert!(!s.trace.swatch_open);
         assert!(s.trace_path_open());
+    }
+
+    fn synthetic_trace_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let y0 = (h as f32 * 0.44) as u32;
+        let y1 = (h as f32 * 0.56) as u32;
+        let x0 = (w as f32 * 0.08) as u32;
+        let x1 = (w as f32 * 0.92) as u32;
+        for y in 0..h {
+            for x in 0..w {
+                let on = y >= y0 && y <= y1 && x >= x0 && x <= x1;
+                let c = if on {
+                    [220u8, 150, 60]
+                } else {
+                    [25u8, 70, 40]
+                };
+                let o = ((y * w + x) * 4) as usize;
+                buf[o] = c[0];
+                buf[o + 1] = c[1];
+                buf[o + 2] = c[2];
+                buf[o + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn auto_trace_tool_metadata() {
+        let t = Tool::AutoTrace;
+        assert_eq!(t.label(), "Auto trace");
+        assert_eq!(t.shortcut(), "D");
+        assert!(t.hint().contains("Auto trace"));
+        assert!(t.hint().contains("Esc"));
+        assert!(!t.uses_drag());
+        assert!(!t.paints_calipers());
+        assert!(Tool::ALL.contains(&Tool::AutoTrace));
+    }
+
+    #[test]
+    fn auto_trace_add_palette_cycle_single_undo_and_layer_ink() {
+        let mut s = MarkingState::new();
+        s.set_tool(Tool::AutoTrace);
+        assert_eq!(s.trace.next_color, palette::SILKSCREEN);
+        let depth = s.annotations.undo_depth();
+        let id = s
+            .add_auto_trace(vec![[10.0, 10.0], [60.0, 12.0], [110.0, 12.0]])
+            .expect("trace added");
+        assert_eq!(s.selected_annotation, Some(id));
+        assert_eq!(s.annotations.undo_depth(), depth + 1, "single undo");
+        match &s.annotations.annotation(id).unwrap().kind {
+            AnnotationKind::Trace { points } => assert_eq!(points.len(), 3, "straight-segment path"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(s.annotations.annotation(id).unwrap().color, palette::SILKSCREEN);
+        assert_eq!(s.trace.next_color, palette::MARKER_YELLOW);
+        assert_eq!(s.tool, Tool::AutoTrace, "tool stays armed");
+
+        let id2 = s
+            .add_auto_trace(vec![[0.0, 0.0], [30.0, 0.0]])
+            .expect("second trace");
+        assert_ne!(id, id2);
+        assert_eq!(
+            s.annotations.annotation(id2).unwrap().color,
+            palette::MARKER_YELLOW
+        );
+        assert_eq!(s.trace.next_color, palette::CORAL);
+        assert_eq!(s.selected_annotation, Some(id2));
+
+        // Changing the active layer ink re-syncs the next auto trace colour.
+        s.annotations.add_layer("Custom", [9, 8, 7]);
+        s.trace.next_color = [1, 1, 1];
+        let id3 = s
+            .add_auto_trace(vec![[1.0, 1.0], [20.0, 1.0]])
+            .unwrap();
+        assert_eq!(s.annotations.annotation(id3).unwrap().color, [9, 8, 7]);
+        assert_eq!(s.trace.next_color, palette::SILKSCREEN, "non-palette falls back to silk");
+
+        assert!(s.undo());
+        assert_eq!(s.annotations.annotation_count(), 2);
+        assert_eq!(s.selected_annotation, None, "selection of removed trace cleared on undo");
+    }
+
+    #[test]
+    fn live_auto_trace_guard_detects_and_maps_errors() {
+        let rgba = synthetic_trace_rgba(160, 100);
+        let click = [80.0, 50.0];
+        // Unfrozen guard.
+        assert_eq!(
+            detect_live_auto_trace(false, Some((&rgba, 160, 100)), click),
+            Err(LiveAutoTraceError::Unfrozen)
+        );
+        // Missing / non-RGBA frame.
+        assert_eq!(
+            detect_live_auto_trace(true, None, click),
+            Err(LiveAutoTraceError::NoFrame)
+        );
+        assert_eq!(
+            detect_live_auto_trace(true, Some((&rgba[..16], 160, 100)), click),
+            Err(LiveAutoTraceError::Detect(om_trace::DetectError::EmptyImage))
+        );
+        // Background click is a detector error (mapped, not panicking).
+        let err = detect_live_auto_trace(true, Some((&rgba, 160, 100)), [2.0, 2.0]).unwrap_err();
+        assert!(matches!(err, LiveAutoTraceError::Detect(_)), "{err:?}");
+
+        // Frozen + RGBA frame: detects a straight horizontal trace.
+        let found = detect_live_auto_trace(true, Some((&rgba, 160, 100)), click).unwrap();
+        assert!(found.points.len() >= 2);
+        assert!(found.points.iter().all(|p| (p[1] - 50.0).abs() < 4.0));
+        let min_x = found.points.iter().map(|p| p[0]).fold(f32::MAX, f32::min);
+        let max_x = found.points.iter().map(|p| p[0]).fold(f32::MIN, f32::max);
+        assert!(max_x - min_x > 110.0, "spans the drawn trace: {min_x}..{max_x}");
+
+        // The detected path feeds the marking state as a normal Trace.
+        let mut s = MarkingState::new();
+        let depth = s.annotations.undo_depth();
+        let id = s.add_auto_trace(found.points).unwrap();
+        assert_eq!(s.annotations.undo_depth(), depth + 1);
+        assert_eq!(s.selected_annotation, Some(id));
+        assert_eq!(s.trace.next_color, palette::MARKER_YELLOW);
+        let ann = s.annotations.annotation(id).unwrap();
+        assert_eq!(ann.color, palette::SILKSCREEN);
+        assert!(matches!(ann.kind, AnnotationKind::Trace { .. }));
     }
 }

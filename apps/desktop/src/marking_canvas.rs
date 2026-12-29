@@ -8,17 +8,19 @@ use eframe::egui::{
 };
 
 use om_annotate::AnnotationKind;
+use om_core::frame::PixelFormat;
 use om_measure::{distance_px, MeasurementKind, Verdict};
 
 use crate::app::OpenMicroApp;
 use crate::icons::{self, Icon};
 use crate::marking::{
-    annotation_bounds, default_callout_offset, format_px_value, hit_annotation, hit_measurement,
-    ink_color, segment_readout, snap_trace_point, verdict_color, verdict_text, CanvasPending,
-    CanvasTarget, Tool, TraceSnap, ViewTransform, ACCENT,
+    annotation_bounds, default_callout_offset, detect_live_auto_trace, format_px_value,
+    hit_annotation, hit_measurement, ink_color, segment_readout, snap_trace_point, verdict_color,
+    verdict_text, CanvasPending, CanvasTarget, LiveAutoTraceError, Tool, TraceSnap, ViewTransform,
+    ACCENT,
 };
 use crate::theme::alpha;
-use crate::widgets;
+use crate::widgets::{self, ToastKind};
 
 const CHIP_BG: Color32 = Color32::from_rgb(0x15, 0x17, 0x1A);
 const CANVAS_TEXT: Color32 = Color32::from_rgb(0xEC, 0xEE, 0xF0);
@@ -122,9 +124,12 @@ impl OpenMicroApp {
         }
 
         // Double-click while Trace is armed finishes the open path (never adds a
-        // duplicate vertex); elsewhere it keeps its existing behavior.
-        if response.double_clicked() && self.mark.tool == Tool::Trace {
-            if !over_ui {
+        // duplicate vertex); Auto trace consumes it so the second click of a
+        // double-click never adds a duplicate or triggers another action.
+        if response.double_clicked()
+            && matches!(self.mark.tool, Tool::Trace | Tool::AutoTrace)
+        {
+            if self.mark.tool == Tool::Trace && !over_ui {
                 if let Some(pos) = response.interact_pointer_pos() {
                     if tr.img_rect.contains(pos) {
                         self.mark.finish_trace_path();
@@ -280,6 +285,52 @@ impl OpenMicroApp {
                 // in the canvas) and clicks only commit vertices here.
                 let min = tr.screen_len_to_image(4.0).max(0.001);
                 let _ = self.mark.trace_click_path(p, min, dims, shift, alt);
+            }
+            Tool::AutoTrace => {
+                if !inside {
+                    return;
+                }
+                let frame = self
+                    .session
+                    .displayed
+                    .as_ref()
+                    .filter(|f| f.format == PixelFormat::Rgba8)
+                    .map(|f| (f.data.as_ref(), f.width, f.height));
+                match detect_live_auto_trace(self.frozen, frame, p) {
+                    Ok(found) => {
+                        let segments = found.points.len().saturating_sub(1);
+                        match self.mark.add_auto_trace(found.points) {
+                            Some(_) => self.toast(
+                                ToastKind::Success,
+                                "Trace detected",
+                                Some(format!(
+                                    "{segments} segments · {:.0} px",
+                                    found.length_px
+                                )),
+                            ),
+                            None => self.toast(
+                                ToastKind::Warning,
+                                "No trace detected",
+                                Some("Click on the centre of a copper trace".to_string()),
+                            ),
+                        }
+                    }
+                    Err(LiveAutoTraceError::Unfrozen) => self.toast(
+                        ToastKind::Info,
+                        "Freeze the live view to auto-trace",
+                        Some("Press Space to freeze the frame, then click a trace.".to_string()),
+                    ),
+                    Err(LiveAutoTraceError::NoFrame) => self.toast(
+                        ToastKind::Warning,
+                        "No still frame available",
+                        Some("Wait for the camera or freeze a frame.".to_string()),
+                    ),
+                    Err(LiveAutoTraceError::Detect(e)) => self.toast(
+                        ToastKind::Warning,
+                        "No trace detected",
+                        Some(e.message().to_string()),
+                    ),
+                }
             }
         }
     }

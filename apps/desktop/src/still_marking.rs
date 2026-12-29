@@ -29,9 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::{boards_dir_in, BoardSideView};
 use crate::marking::{
-    default_callout_offset, finish_trace, hit_annotation, trace_click, trace_endpoint_at,
-    trace_hud_color, undo_trace_point, CanvasPending, TextEntry, Tool, TraceClickOutcome,
-    TraceEndpointHit, TraceFinish, TraceUiState,
+    default_callout_offset, finish_trace, hit_annotation, next_trace_color, trace_click,
+    trace_endpoint_at, trace_hud_color, undo_trace_point, CanvasPending, TextEntry, Tool,
+    TraceClickOutcome, TraceEndpointHit, TraceFinish, TraceUiState,
 };
 
 /// Version written into board markup sidecars.
@@ -347,6 +347,109 @@ impl StillTransform {
 }
 
 // ---------------------------------------------------------------------------
+// Auto trace
+// ---------------------------------------------------------------------------
+
+/// One-shot result of an Auto trace click, drained by the viewer into an app
+/// toast after the canvas frame is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoTraceNotice {
+    pub success: bool,
+    pub title: String,
+    pub detail: String,
+}
+
+fn valid_preview_scale(scale: [f32; 2]) -> [f32; 2] {
+    [
+        if scale[0].is_finite() && scale[0] > 0.0 {
+            scale[0]
+        } else {
+            1.0
+        },
+        if scale[1].is_finite() && scale[1] > 0.0 {
+            scale[1]
+        } else {
+            1.0
+        },
+    ]
+}
+
+/// Full-resolution point → preview pixel coordinates (`preview = full * scale`).
+pub fn full_to_preview_point(p: [f32; 2], scale: [f32; 2]) -> [f32; 2] {
+    let s = valid_preview_scale(scale);
+    [p[0] * s[0], p[1] * s[1]]
+}
+
+/// Preview point → full-resolution pixel coordinates (`full = preview / scale`).
+pub fn preview_to_full_point(p: [f32; 2], scale: [f32; 2]) -> [f32; 2] {
+    let s = valid_preview_scale(scale);
+    [p[0] / s[0], p[1] / s[1]]
+}
+
+/// Map a detected preview polyline back to full-resolution image coordinates.
+pub fn preview_points_to_full(points: &[[f32; 2]], scale: [f32; 2]) -> Vec<[f32; 2]> {
+    points
+        .iter()
+        .map(|p| preview_to_full_point(*p, scale))
+        .collect()
+}
+
+/// Total length of a full-resolution polyline in pixels.
+pub fn polyline_length(points: &[[f32; 2]]) -> f32 {
+    points
+        .windows(2)
+        .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+        .sum()
+}
+
+/// Run [`om_trace::detect_trace`] on a preview RGBA buffer at `click_full`
+/// (full-image coordinates), returning the detected polyline mapped back to
+/// full-image coordinates plus its full-resolution length. Never panics on a
+/// missing or short pixel buffer.
+pub fn detect_trace_from_preview(
+    pixels: Option<&[u8]>,
+    preview_dims: [u32; 2],
+    preview_scale: [f32; 2],
+    click_full: [f32; 2],
+) -> Result<(Vec<[f32; 2]>, f32), AutoTraceNotice> {
+    let not_ready = || AutoTraceNotice {
+        success: false,
+        title: "No trace detected".to_string(),
+        detail: "Still image not ready yet — wait for the preview to load".to_string(),
+    };
+    let (w, h) = (preview_dims[0], preview_dims[1]);
+    if w == 0 || h == 0 {
+        return Err(not_ready());
+    }
+    let Some(need) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return Err(not_ready());
+    };
+    let Some(rgba) = pixels else {
+        return Err(not_ready());
+    };
+    if rgba.len() < need {
+        return Err(not_ready());
+    }
+    let scale = valid_preview_scale(preview_scale);
+    let click_preview = full_to_preview_point(click_full, scale);
+    match om_trace::detect_trace(rgba, w, h, click_preview) {
+        Ok(found) => {
+            let full = preview_points_to_full(&found.points, scale);
+            let length = polyline_length(&full);
+            Ok((full, length))
+        }
+        Err(e) => Err(AutoTraceNotice {
+            success: false,
+            title: "No trace detected".to_string(),
+            detail: e.message().to_string(),
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // StillMarkup: doc + interaction state for one still view
 // ---------------------------------------------------------------------------
 
@@ -372,6 +475,8 @@ pub struct StillMarkup {
     pub trace: TraceUiState,
     /// Endpoint hover for Continue (Idle Trace tool).
     pub trace_hover: Option<TraceEndpointHit>,
+    /// Pending Auto trace result to surface as an app toast.
+    pub auto_trace_notice: Option<AutoTraceNotice>,
 }
 
 impl Default for StillMarkup {
@@ -400,6 +505,7 @@ impl StillMarkup {
             edit_badge: String::new(),
             trace: TraceUiState::default(),
             trace_hover: None,
+            auto_trace_notice: None,
         }
     }
 
@@ -869,6 +975,53 @@ impl StillMarkup {
                 } else {
                     None
                 }
+            }
+        }
+    }
+
+    /// Add a detected trace polyline as a normal Trace annotation in one
+    /// undo step, selecting it and advancing the shared trace colour palette.
+    pub fn add_auto_trace(&mut self, points: Vec<[f32; 2]>) -> u64 {
+        self.sync_trace_layer();
+        let color = self.trace.next_color;
+        let id = self.doc.add_trace_with_color(points, color);
+        self.selected = Some(id);
+        self.edit_for = None;
+        self.trace.next_color = next_trace_color(color);
+        self.adopt_trace_layer_source();
+        self.touch();
+        id
+    }
+
+    /// Drain the last Auto trace click outcome for toast reporting.
+    pub fn take_auto_trace_notice(&mut self) -> Option<AutoTraceNotice> {
+        self.auto_trace_notice.take()
+    }
+
+    /// Handle an Auto trace click at full-image point `click_full` using the
+    /// viewer's preview RGBA buffer. On success adds a Trace annotation and
+    /// returns its id; always leaves a notice for the caller to drain.
+    pub fn auto_trace_at(
+        &mut self,
+        click_full: [f32; 2],
+        pixels: Option<&[u8]>,
+        preview_dims: [u32; 2],
+        preview_scale: [f32; 2],
+    ) -> Option<u64> {
+        match detect_trace_from_preview(pixels, preview_dims, preview_scale, click_full) {
+            Ok((points, length)) => {
+                let segments = points.len().saturating_sub(1);
+                let id = self.add_auto_trace(points);
+                self.auto_trace_notice = Some(AutoTraceNotice {
+                    success: true,
+                    title: "Trace detected".to_string(),
+                    detail: format!("{segments} segments · {length:.0} px"),
+                });
+                Some(id)
+            }
+            Err(notice) => {
+                self.auto_trace_notice = Some(notice);
+                None
             }
         }
     }
@@ -1929,5 +2082,151 @@ mod tests {
         assert!(im.delete_selected());
         save_image_markup(&img, &im).unwrap();
         assert_eq!(load_image_markup(&img).doc.annotation_count(), 0);
+    }
+
+    fn synthetic_preview_rgba(w: u32, h: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let y0 = (h as f32 * 0.44) as u32;
+        let y1 = (h as f32 * 0.56) as u32;
+        let x0 = (w as f32 * 0.08) as u32;
+        let x1 = (w as f32 * 0.92) as u32;
+        for y in 0..h {
+            for x in 0..w {
+                let on = y >= y0 && y <= y1 && x >= x0 && x <= x1;
+                let c = if on { [220u8, 150, 60] } else { [25u8, 70, 40] };
+                let o = ((y * w + x) * 4) as usize;
+                buf[o] = c[0];
+                buf[o + 1] = c[1];
+                buf[o + 2] = c[2];
+                buf[o + 3] = 255;
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn auto_trace_preview_to_full_scaling_uses_separate_xy_factors() {
+        // Preview 100x50 maps to full 300x100: sx = 1/3, sy = 1/2.
+        let scale = [100.0 / 300.0, 50.0 / 100.0];
+        assert_eq!(full_to_preview_point([150.0, 50.0], scale), [50.0, 25.0]);
+        let back = preview_to_full_point([50.0, 25.0], scale);
+        assert!((back[0] - 150.0).abs() < 1e-3 && (back[1] - 50.0).abs() < 1e-3);
+
+        let pixels = synthetic_preview_rgba(100, 50);
+        let click_full = preview_to_full_point([50.0, 25.0], scale);
+        let (full, length) =
+            detect_trace_from_preview(Some(&pixels), [100, 50], scale, click_full).unwrap();
+        let direct = om_trace::detect_trace(&pixels, 100, 50, [50.0, 25.0]).unwrap();
+        assert_eq!(full.len(), direct.points.len());
+        for (f, p) in full.iter().zip(direct.points.iter()) {
+            let expect = preview_to_full_point(*p, scale);
+            assert!((f[0] - expect[0]).abs() < 1e-3, "{f:?} vs {expect:?}");
+            assert!((f[1] - expect[1]).abs() < 1e-3, "{f:?} vs {expect:?}");
+        }
+        assert!(length > 200.0, "full-res length scales up: {length}");
+    }
+
+    #[test]
+    fn still_auto_trace_add_cycles_color_selects_undoes_and_persists() {
+        let tmp = TempDir::new("auto_trace");
+        let img = tmp.path.join("board.png");
+        write_dummy_png(&img);
+        let mut m = StillMarkup::new();
+        assert!(!m.dirty);
+        let id = m.add_auto_trace(vec![[10.0, 10.0], [90.0, 10.0]]);
+        assert_eq!(m.selected, Some(id));
+        assert_eq!(m.edit_for, None);
+        assert!(m.dirty, "touch schedules sidecar save");
+        assert_eq!(m.doc.annotation(id).unwrap().color, palette::SILKSCREEN);
+        assert_eq!(m.trace.next_color, palette::MARKER_YELLOW);
+        let id2 = m.add_auto_trace(vec![[0.0, 20.0], [40.0, 20.0]]);
+        assert_eq!(m.doc.annotation(id2).unwrap().color, palette::MARKER_YELLOW);
+        assert_eq!(m.trace.next_color, palette::CORAL);
+        assert_eq!(m.selected, Some(id2));
+        assert_eq!(m.doc.annotation_count(), 2);
+        assert_eq!(m.doc.undo_depth(), 2, "each auto trace is one undo");
+
+        m.dirty = false;
+        save_image_markup(&img, &m).unwrap();
+        let reloaded = load_image_markup(&img);
+        assert_eq!(reloaded.doc.annotation_count(), 2);
+        let ann = reloaded.doc.annotation(id).unwrap();
+        assert_eq!(ann.color, palette::SILKSCREEN);
+        match &ann.kind {
+            AnnotationKind::Trace { points } => assert_eq!(points, &vec![[10.0, 10.0], [90.0, 10.0]]),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(m.undo());
+        assert_eq!(m.doc.annotation_count(), 1);
+        assert_eq!(m.selected, None, "selection of removed trace cleared on undo");
+        assert!(m.undo());
+        assert_eq!(m.doc.annotation_count(), 0);
+        assert_eq!(m.selected, None);
+    }
+
+    #[test]
+    fn still_auto_trace_at_success_notice_scales_and_drains() {
+        let pixels = synthetic_preview_rgba(100, 50);
+        let scale = [100.0 / 300.0, 50.0 / 100.0];
+        let click_full = preview_to_full_point([50.0, 25.0], scale);
+        let mut m = StillMarkup::new();
+        m.set_tool(Tool::AutoTrace);
+        let id = m
+            .auto_trace_at(click_full, Some(&pixels), [100, 50], scale)
+            .expect("detected");
+        let notice = m.take_auto_trace_notice().expect("notice set");
+        assert!(notice.success);
+        assert_eq!(notice.title, "Trace detected");
+        assert!(notice.detail.contains("segments"), "{:?}", notice.detail);
+        assert!(notice.detail.ends_with(" px"));
+        assert!(m.take_auto_trace_notice().is_none(), "drained once");
+
+        let ann = m.doc.annotation(id).unwrap();
+        assert_eq!(ann.color, palette::SILKSCREEN);
+        match &ann.kind {
+            AnnotationKind::Trace { points } => {
+                assert!(points.len() >= 2);
+                // Full-resolution coordinates (300x100), not preview (100x50).
+                let max_x = points.iter().map(|p| p[0]).fold(f32::MIN, f32::max);
+                assert!(max_x > 220.0, "full-res x span: {max_x}");
+                assert!(points.iter().all(|p| (p[1] - 50.0).abs() < 6.0));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(m.tool, Tool::AutoTrace, "stays armed");
+        assert!(m.dirty);
+    }
+
+    #[test]
+    fn still_auto_trace_at_failure_and_missing_pixels_notices() {
+        let mut m = StillMarkup::new();
+        m.set_tool(Tool::AutoTrace);
+
+        // Background click: detector error notice, no annotation.
+        let pixels = synthetic_preview_rgba(100, 50);
+        let id = m.auto_trace_at([15.0, 15.0], Some(&pixels), [100, 50], [0.5, 0.5]);
+        assert!(id.is_none());
+        let n = m.take_auto_trace_notice().unwrap();
+        assert!(!n.success);
+        assert_eq!(n.title, "No trace detected");
+        assert!(!n.detail.is_empty());
+        assert_eq!(m.doc.annotation_count(), 0);
+
+        // Missing pixels.
+        assert!(m.auto_trace_at([50.0, 25.0], None, [100, 50], [0.5, 0.5]).is_none());
+        let n = m.take_auto_trace_notice().unwrap();
+        assert!(!n.success);
+        assert!(n.detail.contains("not ready"), "{:?}", n.detail);
+
+        // Short pixel buffer: no panic, same not-ready warning.
+        let short = [0u8; 10];
+        assert!(m
+            .auto_trace_at([50.0, 25.0], Some(&short), [100, 50], [0.5, 0.5])
+            .is_none());
+        let n = m.take_auto_trace_notice().unwrap();
+        assert!(!n.success);
+        assert!(n.detail.contains("not ready"), "{:?}", n.detail);
+        assert_eq!(m.doc.annotation_count(), 0);
     }
 }

@@ -615,6 +615,8 @@ impl OpenMicroApp {
                 }
             } else if continue_hover {
                 "Click to continue · Alt starts new".into()
+            } else if self.mark.tool == Tool::AutoTrace && !self.frozen {
+                "Auto trace: freeze the live view (Space), then click a trace · Esc cancels".into()
             } else {
                 self.mark.tool.hint().to_string()
             };
@@ -916,6 +918,7 @@ fn tool_icon(tool: Tool) -> Icon {
         Tool::Arrow => Icon::Arrow,
         Tool::Pin => Icon::Pin,
         Tool::Trace => Icon::Trace,
+        Tool::AutoTrace => Icon::AutoTrace,
         Tool::QuickCaliper => Icon::Caliper,
     }
 }

@@ -1364,7 +1364,7 @@ pub struct BoardViewerState {
 
     front_path: Option<PathBuf>,
     back_path: Option<PathBuf>,
-    overlay: Option<(OverlayKey, AlignImage)>,
+    pub(crate) overlay: Option<(OverlayKey, AlignImage)>,
     overlay_builds: u64,
     loader: ImageLoader,
     front_req: Option<u64>,

@@ -32,7 +32,7 @@ const TOOLBAR_EXPORT_W: f32 = 40.0;
 const TOOLBAR_H: f32 = 36.0;
 
 /// Tools offered in the still viewer toolbar (no measurement/caliper).
-pub const STILL_TOOLS: [Tool; 7] = [
+pub const STILL_TOOLS: [Tool; 8] = [
     Tool::Select,
     Tool::Callout,
     Tool::Text,
@@ -40,6 +40,7 @@ pub const STILL_TOOLS: [Tool; 7] = [
     Tool::Arrow,
     Tool::Pin,
     Tool::Trace,
+    Tool::AutoTrace,
 ];
 
 fn keyline() -> Color32 {
@@ -59,6 +60,7 @@ fn tool_icon(tool: Tool) -> Icon {
         Tool::Arrow => Icon::Arrow,
         Tool::Pin => Icon::Pin,
         Tool::Trace => Icon::Trace,
+        Tool::AutoTrace => Icon::AutoTrace,
         Tool::QuickCaliper => Icon::Caliper,
     }
 }
@@ -67,15 +69,33 @@ fn tool_icon(tool: Tool) -> Icon {
 // Geometry of floating UI (shared by input blocking + rendering)
 // ---------------------------------------------------------------------------
 
-/// Bottom-centre floating markup toolbar rectangle.
-pub fn toolbar_geom(canvas: Rect) -> Rect {
+/// Shared toolbar sizing: the full-size metrics unless the canvas is too
+/// narrow, in which case buttons/gaps shrink proportionally so every control
+/// stays on the bar. Both geometry and rendering use these values.
+fn toolbar_metrics(canvas: Rect) -> (f32, f32, f32) {
     let icon_buttons = STILL_TOOLS.len() as f32 + 3.0; // undo, redo, layers
-    let total_buttons = icon_buttons + 1.0; // + CSV export
-    let gaps = total_buttons - 1.0;
-    let w = icon_buttons * TOOLBAR_BUTTON
+    let gaps = icon_buttons; // total buttons = icon_buttons + CSV => gaps - 1
+    let avail = (canvas.width() - 16.0).max(120.0);
+    let full_w = icon_buttons * TOOLBAR_BUTTON
         + TOOLBAR_EXPORT_W
         + gaps * TOOLBAR_GAP
         + 12.0;
+    if full_w <= avail {
+        return (TOOLBAR_BUTTON, TOOLBAR_GAP, TOOLBAR_EXPORT_W);
+    }
+    let export_w = 32.0_f32.min(TOOLBAR_EXPORT_W);
+    let gap = 2.0;
+    let avail_for_buttons = (avail - export_w - gaps * gap - 12.0).max(1.0);
+    let button = (avail_for_buttons / icon_buttons).clamp(18.0, TOOLBAR_BUTTON);
+    (button, gap, export_w)
+}
+
+/// Bottom-centre floating markup toolbar rectangle.
+pub fn toolbar_geom(canvas: Rect) -> Rect {
+    let icon_buttons = STILL_TOOLS.len() as f32 + 3.0; // undo, redo, layers
+    let gaps = icon_buttons; // total buttons = icon_buttons + CSV => gaps - 1
+    let (button, gap, export_w) = toolbar_metrics(canvas);
+    let w = icon_buttons * button + export_w + gaps * gap + 12.0;
     let w = w.min((canvas.width() - 16.0).max(120.0));
     Rect::from_min_size(
         pos2(canvas.center().x - w * 0.5, canvas.bottom() - 12.0 - TOOLBAR_H),
@@ -171,6 +191,7 @@ pub fn canvas_input(
     tr: &StillTransform,
     markup: &mut StillMarkup,
     overlay_blocks: &[Rect],
+    pixels: Option<&[u8]>,
 ) -> StillInput {
     let mut out = StillInput::default();
     let over_ui = pointer
@@ -224,6 +245,10 @@ pub fn canvas_input(
                 }
             }
             out.double_click_consumed = true;
+        } else if markup.tool == Tool::AutoTrace {
+            // Auto trace is click-to-detect: the first click already traced,
+            // the second click of a double-click is ignored and never fits.
+            out.double_click_consumed = true;
         } else if !over_ui && markup.tool == Tool::Select {
             if let Some(pos) = response.interact_pointer_pos() {
                 if tr.img_rect().contains(pos) {
@@ -265,6 +290,9 @@ pub fn canvas_input(
                             response.ctx.input(|i| (i.modifiers.shift, i.modifiers.alt));
                         let min = tr.screen_len_to_full(4.0).max(0.001);
                         let _ = markup.trace_click_path(p, min, tr.full_dims, shift, alt);
+                    }
+                    Tool::AutoTrace => {
+                        markup.auto_trace_at(p, pixels, tr.preview_dims, tr.preview_scale());
                     }
                     Tool::Highlight | Tool::Arrow | Tool::QuickCaliper => {}
                 }
@@ -688,6 +716,7 @@ pub fn ui_toolbar(
 ) -> StillToolbarEvents {
     let mut ev = StillToolbarEvents::default();
     let bar_rect = toolbar_geom(canvas);
+    let (button_w, gap, export_w) = toolbar_metrics(canvas);
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(bar_rect)
@@ -699,7 +728,7 @@ pub fn ui_toolbar(
                 .corner_radius(10)
                 .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(TOOLBAR_GAP, 0.0);
+                    ui.spacing_mut().item_spacing = vec2(gap, 0.0);
                     for tool in STILL_TOOLS {
                         let active = markup.tool == tool;
                         let tip = format!(
@@ -714,7 +743,7 @@ pub fn ui_toolbar(
                             tool_icon(tool),
                             &tip,
                             active,
-                            vec2(TOOLBAR_BUTTON, 28.0),
+                            vec2(button_w, 28.0),
                         )
                         .clicked()
                         {
@@ -729,7 +758,7 @@ pub fn ui_toolbar(
                         if can_undo { "Undo (⌘Z)" } else { "Nothing to undo" },
                         false,
                         can_undo,
-                        vec2(TOOLBAR_BUTTON, 28.0),
+                        vec2(button_w, 28.0),
                     )
                     .clicked()
                     {
@@ -747,7 +776,7 @@ pub fn ui_toolbar(
                         },
                         false,
                         can_redo,
-                        vec2(TOOLBAR_BUTTON, 28.0),
+                        vec2(button_w, 28.0),
                     )
                     .clicked()
                     {
@@ -759,7 +788,7 @@ pub fn ui_toolbar(
                         Icon::Layers,
                         "Layers & markups",
                         markup.layers_open,
-                        vec2(TOOLBAR_BUTTON, 28.0),
+                        vec2(button_w, 28.0),
                     )
                     .clicked()
                     {
@@ -767,7 +796,7 @@ pub fn ui_toolbar(
                     }
                     let csv = ui
                         .add_sized(
-                            [TOOLBAR_EXPORT_W, 28.0],
+                            [export_w, 28.0],
                             Button::new(RichText::new("CSV").size(10.0).color(p.text_dim))
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE)
