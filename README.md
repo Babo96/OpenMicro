@@ -36,6 +36,31 @@ Implementation in progress (M1/M2). On `main`:
 - **Next:** GPU shader preview path, project save/load + reports, more measurement tools/edge snap,
   replay ring UI, real Windows/Linux hardware validation, M3 polish.
 
+## Builds, CI and releases
+
+GitHub Actions workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+- **Every PR** runs `cargo test --workspace --locked` on Linux x64, Windows x64 and macOS arm64.
+- **Every push to `main`** runs the tests, builds release artifacts for all three OSes and refreshes the
+  rolling pre-release **`main-latest`** (not a stable release):
+  - `OpenMicro-macOS-universal.zip` — macOS app bundle (arm64 + x86_64, ad-hoc signed)
+  - `OpenMicro-linux-x64.tar.gz` — Linux x64 binary + `.desktop` entry + icon
+  - `OpenMicro-windows-x64.zip` — Windows x64 executable
+- **Tagged releases** use semver tags (`vMAJOR.MINOR.PATCH`, optional `-prerelease`, e.g. `v0.1.0`
+  or `v0.2.0-rc.1`). Pushing such a tag validates the tag, runs the tests, packages all three OS
+  artifacts and publishes a GitHub Release with generated release notes and the artifacts attached.
+  Tags with a pre-release suffix are published as pre-releases.
+
+```bash
+# cut a release from main
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+**Local macOS packaging:** `scripts/package_macos.sh [--universal] [--install]` builds
+`dist/OpenMicro.app` (optionally arm64 + x86_64) and with `--install` copies it to
+`/Applications/OpenMicro.app`.
+
 ## Documents
 
 | File | What it covers |
