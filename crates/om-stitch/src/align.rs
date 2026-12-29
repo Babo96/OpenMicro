@@ -24,6 +24,11 @@ pub(crate) struct FeatureModel {
     pub sim: Similarity,
     pub inliers: usize,
     pub confidence: f32,
+    /// The best model maps the new view onto the reference almost identically
+    /// (duplicate frame / frozen camera / same-position view). The caller
+    /// decides whether this is an accepted sharpness upgrade or a rejected
+    /// duplicate.
+    pub near_identity: bool,
 }
 
 /// Why the feature path rejected a candidate pair.
@@ -38,9 +43,6 @@ pub(crate) enum FeatureReject {
         inliers: usize,
     },
     TooMuchRotationOrScale,
-    /// The best model maps the new view onto the reference almost identically
-    /// (duplicate frame / frozen camera / only a static background matched).
-    NoMovement,
 }
 
 /// Hamming distance between two 256-bit descriptors.
@@ -379,7 +381,11 @@ pub(crate) fn align_features(
         let dy = m.p.1 - m.q.1;
         dx * dx + dy * dy <= STATIC_MATCH_EPS * STATIC_MATCH_EPS
     };
-    let moving_matches: Vec<Match> = matches.iter().copied().filter(|m| !is_static_match(m)).collect();
+    let moving_matches: Vec<Match> = matches
+        .iter()
+        .copied()
+        .filter(|m| !is_static_match(m))
+        .collect();
     let moving_frac = moving_matches.len() as f32 / matches.len().max(1) as f32;
 
     let all_res = ransac_similarity(&matches, cfg);
@@ -444,16 +450,16 @@ pub(crate) fn align_features(
     {
         return Err(FeatureReject::TooMuchRotationOrScale);
     }
-    // Duplicate view: essentially identity transform (frozen frame, camera not
-    // moved, or only a static background matched). Reject instead of stacking
-    // the same picture on top of the previous tile.
-    if shift_of(&res) < 1.2 && rot.abs() < 0.25 && scale_dev < 0.006 {
-        return Err(FeatureReject::NoMovement);
-    }
+    // Near-identity view: essentially identity transform (frozen frame,
+    // camera not moved, same-position view, or only a static background
+    // matched). Flagged and returned to the caller instead of rejected here:
+    // the session accepts it only when the new tile is a sharper upgrade.
+    let near_identity = shift_of(&res) < 1.2 && rot.abs() < 0.25 && scale_dev < 0.006;
     Ok(FeatureModel {
         sim: res.sim,
         inliers,
         confidence,
+        near_identity,
     })
 }
 

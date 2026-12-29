@@ -13,9 +13,17 @@
 //!   (`Default` gives sensible PCB values).
 //! * [`StitchSession::add_tile`] — register a new tile against the previous
 //!   tile (or, failing that, earlier tiles, most recent first). On error the
-//!   session is left completely unchanged.
+//!   session is left completely unchanged. A same-position view (near-identity
+//!   transform) is accepted as an
+//!   [`AlignmentMethod::SharpnessUpgrade`] when the new tile is sufficiently
+//!   sharper than every tile already covering that footprint; otherwise it is
+//!   rejected as [`StitchError::NoMovement`].
+//! * [`StitchSession::match_preview`] — non-mutating live-frame registration:
+//!   map a live camera frame into the session's mosaic canvas frame as soon as
+//!   features match, including near-identity (same position) views.
 //! * [`StitchSession::render`] / [`StitchSession::render_preview`] — composite
-//!   the mosaic with feather blending and per-tile exposure compensation.
+//!   the mosaic with center+sharpness weighted feather blending and per-tile
+//!   exposure compensation, at full canvas resolution.
 //!
 //! # Algorithm
 //!
@@ -28,21 +36,27 @@
 //!    BRIEF descriptors, brute-force mutual-nearest-neighbour matching with a
 //!    Lowe ratio test, 2-point similarity RANSAC (MSAC scoring) and a
 //!    least-squares (Procrustes) refinement on the inliers. The model has four
-//!    degrees of freedom: rotation, uniform scale and translation.
+//!    degrees of freedom: rotation, uniform scale and translation. Near
+//!    identity models are flagged rather than rejected so `add_tile` can apply
+//!    the sharpness-upgrade rule.
 //! 3. **Fallback — phase correlation**: Hann-windowed FFT cross-power spectrum
 //!    on the working images (`rustfft`), sub-pixel peak refinement, accepted
 //!    only with a dominant peak and high zero-mean NCC over the overlap. This
 //!    recovers pure translation (`scale = 1`, `rotation = 0`) for low-texture
-//!    tiles.
+//!    tiles, including zero-shift near-identity frames (which then go through
+//!    the same sharpness-upgrade check in `add_tile`).
 //! 4. **Validation**: minimum inliers, inlier ratio, residual, rotation within
 //!    `+-max_rotation_deg`, scale within `1 +- max_scale_deviation` and overlap
 //!    of at least `min_overlap_fraction` of the smaller tile.
 //! 5. **Compositing**: each tile is inverse-mapped (general 3x3 affine
 //!    inverse, bilinear sampling) into a canvas sized from the transformed tile
 //!    footprints. Feather blending accumulates RGB * weight in `f32` with a
-//!    smoothstep border weight; hard blending paints tiles in order (later
-//!    wins). Exposure compensation computes per-channel gain from the mean
-//!    intensity ratio in the overlap and propagates it along the chain.
+//!    smoothstep border weight multiplied by a centrality weight (tile centre
+//!    strongly preferred over edges) and a sharpness weight built from a
+//!    per-tile, stored-downsampled local Sobel gradient map and the tile's mean
+//!    sharpness. Hard blending paints tiles in order (later wins). Exposure
+//!    compensation computes per-channel gain from the mean intensity ratio in
+//!    the overlap and propagates it along the chain.
 
 mod align;
 mod blend;
@@ -50,6 +64,7 @@ mod features;
 mod math;
 mod phase;
 mod prep;
+mod sharp;
 pub mod synthetic;
 
 use std::fmt;
@@ -74,8 +89,12 @@ pub const DEFAULT_MAX_CANVAS_PX: u64 = 150_000_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
-    /// Weighted average with smoothstep border weights (ramp band =
-    /// `feather_fraction` of the smaller tile dimension). Default.
+    /// Center+sharpness weighted average. The existing smoothstep border
+    /// ramp (`feather_fraction` of the smaller tile dimension) is multiplied
+    /// by a centrality weight (tile centre preferred strongly over edges) and
+    /// a sharpness weight (sharper tiles and sharper local neighbourhoods
+    /// preferred; see [`StitchConfig::center_weighting`] and
+    /// [`StitchConfig::sharpness_weighting`]). Default.
     #[default]
     Feather,
     /// Tiles are painted in order; later tiles overwrite earlier ones.
@@ -90,6 +109,9 @@ pub enum AlignmentMethod {
     Features,
     /// FFT phase correlation (translation only).
     PhaseCorrelation,
+    /// Same-position view accepted because it is sharper than every tile
+    /// already covering that footprint (near-identity transform).
+    SharpnessUpgrade,
     /// First tile of the session (identity transform).
     #[default]
     Identity,
@@ -131,6 +153,25 @@ pub struct StitchConfig {
     pub gain_min: f32,
     /// Upper end of the exposure gain clamp.
     pub gain_max: f32,
+    /// Weight feather blending towards each tile's central region (centrality
+    /// factor `0.02 + 0.98 * (1 - r^2)^center_power`). Enabled by default.
+    pub center_weighting: bool,
+    /// Exponent of the centrality falloff. Larger values concentrate the
+    /// contribution more tightly around the tile centre. Default `2.0`.
+    pub center_power: f32,
+    /// Weight feather blending towards sharper tiles and sharper local
+    /// neighbourhoods using a per-tile stored sharpness map. Enabled by
+    /// default.
+    pub sharpness_weighting: bool,
+    /// Exponent of the sharpness weighting: applied to the local sharpness
+    /// factor and twice to the tile-level sharpness factor (so a globally
+    /// sharper tile decisively wins its overlaps). Larger values are more
+    /// decisive. Default `2.0`.
+    pub sharpness_power: f32,
+    /// Minimum ratio `new_mean_sharpness / covering_tile_mean_sharpness` for a
+    /// near-identity tile to be accepted as
+    /// [`AlignmentMethod::SharpnessUpgrade`]. Default `1.06`.
+    pub upgrade_min_sharpness_gain: f32,
 }
 
 impl Default for StitchConfig {
@@ -149,6 +190,11 @@ impl Default for StitchConfig {
             feather_fraction: 0.08,
             gain_min: 0.7,
             gain_max: 1.4,
+            center_weighting: true,
+            center_power: 2.0,
+            sharpness_weighting: true,
+            sharpness_power: 2.0,
+            upgrade_min_sharpness_gain: 1.06,
         }
     }
 }
@@ -326,9 +372,27 @@ impl fmt::Display for AlignmentMethod {
         f.write_str(match self {
             AlignmentMethod::Features => "features",
             AlignmentMethod::PhaseCorrelation => "phase-correlation",
+            AlignmentMethod::SharpnessUpgrade => "sharpness-upgrade",
             AlignmentMethod::Identity => "identity",
         })
     }
+}
+
+/// Result of matching a live frame against the current stitched tiles.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PreviewMatch {
+    /// Live tile pixel-centre coordinates -> session mosaic canvas coords
+    /// (same frame as [`TilePlacement::transform`]; subtract
+    /// [`StitchSession::canvas_origin`] and scale to map into the rendered
+    /// canvas image).
+    pub transform: Mat3,
+    /// Index of the stored tile the live frame matched best.
+    pub matched_with: usize,
+    pub inliers: usize,
+    pub confidence: f32,
+    pub overlap_fraction: f32,
+    /// `Features` or `PhaseCorrelation` (never `SharpnessUpgrade`).
+    pub method: AlignmentMethod,
 }
 
 /// Result of [`phase_correlation_shift`].
@@ -400,6 +464,8 @@ struct Candidate {
     inliers: usize,
     confidence: f32,
     overlap_fraction: f64,
+    /// Candidate maps the new view almost exactly onto the reference tile.
+    near_identity: bool,
 }
 
 #[derive(Clone)]
@@ -419,6 +485,7 @@ pub struct StitchSession {
     tiles: Vec<StitchedTile>,
     placements: Vec<TilePlacement>,
     prep: Vec<TilePrep>,
+    sharpness: Vec<sharp::SharpnessMap>,
 }
 
 impl fmt::Debug for StitchSession {
@@ -464,6 +531,22 @@ fn to_full(t_work: &Mat3, new_gray: &prep::GrayWork, ref_gray: &prep::GrayWork) 
         [0.0, 0.0, 1.0],
     ];
     math::mul(&math::mul(&s_ref_inv, t_work), &s_new)
+}
+
+/// True when two full-resolution canvas transforms place a same-sized tile at
+/// essentially the same footprint (same-position capture / upgrade chain).
+fn transforms_same_footprint(a: &Mat3, b: &Mat3) -> bool {
+    let Some(inv_b) = math::invert_affine(b) else {
+        return false;
+    };
+    let rel = math::mul(&inv_b, a);
+    if !math::is_finite(&rel) {
+        return false;
+    }
+    let (tx, ty) = math::translation(&rel);
+    tx.hypot(ty) < 4.0
+        && math::rotation_deg(&rel).abs() < 0.25
+        && (math::scale_of(&rel) - 1.0).abs() < 0.01
 }
 
 fn error_rank(e: &StitchError) -> u8 {
@@ -547,6 +630,7 @@ impl StitchSession {
             tiles: Vec::new(),
             placements: Vec::new(),
             prep: Vec::new(),
+            sharpness: Vec::new(),
         }
     }
 
@@ -570,6 +654,7 @@ impl StitchSession {
         let new_prep = TilePrep {
             prep: prep::TilePrep::new(&image, self.config.work_max_dim, self.config.max_features),
         };
+        let new_sharpness = sharp::SharpnessMap::from_image(&image);
 
         if self.tiles.is_empty() {
             let placement = TilePlacement {
@@ -592,6 +677,7 @@ impl StitchSession {
             });
             self.placements.push(placement.clone());
             self.prep.push(new_prep);
+            self.sharpness.push(new_sharpness);
             return Ok(placement);
         }
 
@@ -605,8 +691,50 @@ impl StitchSession {
                 || self.prep[cand].prep.features.points.len() < PHASE_LOW_TEXTURE_KP;
             match self.try_candidate(cand, &new_prep.prep, &image, is_previous || low_texture) {
                 Ok(c) => {
-                    chosen = Some(c);
-                    break;
+                    if c.near_identity {
+                        let canvas_transform =
+                            math::mul(&self.tiles[c.reference].placement.transform, &c.transform);
+                        // Compare the new tile against the matched reference and
+                        // any other tile already covering the same footprint, so
+                        // a sharper duplicate cannot re-upgrade over an even
+                        // sharper tile at the same position.
+                        let mut required_mean = self.sharpness[c.reference]
+                            .mean
+                            .max(sharp::SHARPNESS_MIN_MEAN);
+                        for (j, t) in self.tiles.iter().enumerate() {
+                            if j != c.reference
+                                && transforms_same_footprint(
+                                    &canvas_transform,
+                                    &t.placement.transform,
+                                )
+                            {
+                                required_mean = required_mean
+                                    .max(self.sharpness[j].mean.max(sharp::SHARPNESS_MIN_MEAN));
+                            }
+                        }
+                        let gain = self.config.upgrade_min_sharpness_gain.max(1.0);
+                        if new_sharpness.mean >= required_mean * gain {
+                            chosen = Some(Candidate {
+                                method: AlignmentMethod::SharpnessUpgrade,
+                                // A same-position upgrade is snapped exactly
+                                // onto the reference footprint: sub-pixel
+                                // alignment jitter from the near-identity model
+                                // (e.g. between a blurred and sharp view) would
+                                // only misregister the sharper pixels.
+                                transform: math::IDENTITY,
+                                ..c
+                            });
+                            break;
+                        }
+                        record_error(&mut best_err, StitchError::NoMovement);
+                        // A same-position view that is not an upgrade must not
+                        // fall through to an older tile (which could otherwise
+                        // look like an "upgrade" over a blurry earlier copy).
+                        break;
+                    } else {
+                        chosen = Some(c);
+                        break;
+                    }
                 }
                 Err(e) => record_error(&mut best_err, e),
             }
@@ -654,11 +782,13 @@ impl StitchSession {
         });
         self.placements.push(placement.clone());
         self.prep.push(new_prep);
+        self.sharpness.push(new_sharpness);
         Ok(placement)
     }
 
     /// Try to align the new tile against one earlier tile: features first,
-    /// then phase correlation. Returns a validated full-resolution transform.
+    /// then phase correlation. Returns a validated full-resolution transform,
+    /// including near-identity candidates (flagged, not rejected).
     fn try_candidate(
         &self,
         cand: usize,
@@ -671,7 +801,6 @@ impl StitchSession {
         let (w_new, h_new) = (image.width, image.height);
         let (w_ref, h_ref) = (self.tiles[cand].image.width, self.tiles[cand].image.height);
         let mut err: Option<StitchError> = None;
-        let mut no_movement = false;
 
         // --- Primary: feature matching + similarity RANSAC. ---
         match align::align_features(&new_prep.features, &ref_prep.features, cfg) {
@@ -697,6 +826,7 @@ impl StitchSession {
                             inliers: m.inliers,
                             confidence: m.confidence,
                             overlap_fraction: overlap,
+                            near_identity: m.near_identity,
                         });
                     }
                 }
@@ -728,16 +858,10 @@ impl StitchSession {
             Err(align::FeatureReject::TooMuchRotationOrScale) => {
                 record_error(&mut err, StitchError::TooMuchRotationOrScale);
             }
-            Err(align::FeatureReject::NoMovement) => {
-                no_movement = true;
-                record_error(&mut err, StitchError::NoMovement);
-            }
         }
 
         // --- Fallback: phase correlation (pure translation). ---
-        // Skipped for a duplicate view: phase correlation would happily report a
-        // zero shift and stack the tile on top of the previous one.
-        if allow_phase && !no_movement {
+        if allow_phase {
             if let Some(pr) = phase::phase_correlation(&ref_prep.gray, &new_prep.gray) {
                 let confidence =
                     pr.ncc.clamp(0.0, 1.0) * ((pr.peak_ratio - 1.0) / 1.5).clamp(0.0, 1.0);
@@ -752,12 +876,14 @@ impl StitchSession {
                         && math::invert_affine(&t_full).is_some()
                         && overlap >= cfg.min_overlap_fraction as f64
                     {
-                        if shift_mag < 1.2 && overlap >= 0.985 {
-                            // Static background / duplicate frame: phase found
-                            // (0,0) and the footprints completely coincide.
-                            record_error(&mut err, StitchError::NoMovement);
-                            return Err(err.unwrap_or(StitchError::NoMovement));
-                        }
+                        // Zero/near-zero shift with (almost) coincident
+                        // footprints is a near-identity candidate: `add_tile`
+                        // applies the sharpness-upgrade rule and
+                        // `match_preview` accepts it. The shift tolerance is a
+                        // little wider than the feature-path threshold because
+                        // phase correlation on a blurred copy can estimate a
+                        // ~1 px sub-pixel bias.
+                        let near_identity = shift_mag < 2.5 && overlap >= 0.985;
                         return Ok(Candidate {
                             reference: cand,
                             transform: t_full,
@@ -765,6 +891,7 @@ impl StitchSession {
                             inliers: 0,
                             confidence,
                             overlap_fraction: overlap,
+                            near_identity,
                         });
                     }
                     record_error(&mut err, StitchError::NoOverlap);
@@ -788,6 +915,7 @@ impl StitchSession {
         let removed = self.tiles.pop().is_some();
         self.placements.pop();
         self.prep.pop();
+        self.sharpness.pop();
         removed
     }
 
@@ -811,15 +939,18 @@ impl StitchSession {
         self.tiles.clear();
         self.placements.clear();
         self.prep.clear();
+        self.sharpness.clear();
     }
 
     fn render_tiles(&self) -> Vec<blend::RenderTile<'_>> {
         self.tiles
             .iter()
-            .map(|t| blend::RenderTile {
+            .zip(self.sharpness.iter())
+            .map(|(t, s)| blend::RenderTile {
                 transform: &t.placement.transform,
                 image: &t.image,
                 gain: t.placement.exposure_gain,
+                sharpness: s,
             })
             .collect()
     }
@@ -863,12 +994,7 @@ impl StitchSession {
             return Err(StitchError::NoTiles);
         }
         let tiles = self.render_tiles();
-        blend::render(
-            &tiles,
-            self.config.blend,
-            self.config.feather_fraction,
-            self.config.max_canvas_px,
-        )
+        blend::render(&tiles, &self.config)
     }
 
     /// Render the mosaic and box-downsample it so the long side is at most
@@ -878,6 +1004,80 @@ impl StitchSession {
     pub fn render_preview(&self, max_dim: u32) -> Result<RgbaImage, StitchError> {
         let full = self.render()?;
         Ok(blend::downsample(&full, max_dim))
+    }
+
+    /// Match a live frame against any existing tile without mutating the
+    /// session.
+    ///
+    /// Unlike [`StitchSession::add_tile`], near-identity matches are accepted
+    /// (the live camera still shows the same position as an accepted tile) and
+    /// no sharpness-upgrade check is applied. Feature matching is tried
+    /// against every stored tile (most recent first), with the phase-correlation
+    /// fallback for low-texture frames; the best validated match by
+    /// confidence/overlap is returned. Rotation, scale and overlap limits are
+    /// the same as `add_tile`.
+    ///
+    /// # Coordinate contract
+    ///
+    /// `PreviewMatch::transform` maps live-frame pixel-centre coordinates
+    /// (pixel `(i, j)` at `(i, j)`, frame spanning `[-0.5, w-0.5]`) into the
+    /// session's mosaic canvas-coordinate frame — the same frame used by
+    /// [`TilePlacement::transform`]. To draw the live frame as a ghost over
+    /// the rendered canvas image, map its corners with `transform`, subtract
+    /// [`StitchSession::canvas_origin`], and scale by the ratio of the rendered
+    /// preview size to [`StitchSession::canvas_size`].
+    pub fn match_preview(&self, image: &RgbaImage) -> Result<PreviewMatch, StitchError> {
+        validate_tile(image)?;
+        if self.tiles.is_empty() {
+            return Err(StitchError::NoTiles);
+        }
+        let new_prep =
+            prep::TilePrep::new(image, self.config.work_max_dim, self.config.max_features);
+        let idx = self.tiles.len();
+        let new_kp = new_prep.features.points.len();
+        let mut best: Option<(f32, PreviewMatch)> = None;
+        let mut best_err: Option<StitchError> = None;
+        for cand in (0..idx).rev() {
+            let is_previous = cand == idx - 1;
+            let low_texture = new_kp < PHASE_LOW_TEXTURE_KP
+                || self.prep[cand].prep.features.points.len() < PHASE_LOW_TEXTURE_KP;
+            match self.try_candidate(cand, &new_prep, image, is_previous || low_texture) {
+                Ok(c) => {
+                    let canvas_transform =
+                        math::mul(&self.tiles[c.reference].placement.transform, &c.transform);
+                    if !math::is_finite(&canvas_transform)
+                        || math::invert_affine(&canvas_transform).is_none()
+                    {
+                        record_error(&mut best_err, StitchError::UnsafeTransform);
+                        continue;
+                    }
+                    let overlap = c.overlap_fraction as f32;
+                    let score = c.confidence * (0.5 + 0.5 * overlap) + 0.0001 * c.inliers as f32;
+                    let replace = match &best {
+                        None => true,
+                        Some((s, _)) => score > *s,
+                    };
+                    if replace {
+                        best = Some((
+                            score,
+                            PreviewMatch {
+                                transform: canvas_transform,
+                                matched_with: c.reference,
+                                inliers: c.inliers,
+                                confidence: c.confidence,
+                                overlap_fraction: overlap,
+                                method: c.method,
+                            },
+                        ));
+                    }
+                }
+                Err(e) => record_error(&mut best_err, e),
+            }
+        }
+        match best {
+            Some((_, m)) => Ok(m),
+            None => Err(best_err.unwrap_or(StitchError::NoOverlap)),
+        }
     }
 }
 
