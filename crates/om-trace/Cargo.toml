@@ -1,0 +1,7 @@
+[package]
+name = "om-trace"
+version.workspace = true
+edition.workspace = true
+description = "Automatic PCB trace detection from a click point on an RGBA still image (pure std)."
+
+[dependencies]
