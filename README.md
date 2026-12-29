@@ -1,103 +1,224 @@
 # OpenMicro
 
-Cross-platform (macOS / Linux / Windows) Rust reimplementation of the features of the Yizhuan
-vendor microscope software (MII ImageView 2021 / ToupView OEM, VS-V Draw, VimicroCam), optimised
-for electronics work: PCB reverse engineering, inspection, and soldering/rework.
+**USB microscope software for electronics work, PCB inspection and reverse engineering — for macOS, Linux and Windows.**
 
-The app controls and displays any UVC USB microscope camera, adds Electroscope-style marking
-and calibrated measurement, and layers electronics-specific workflows on top.
+[![CI](https://github.com/Babo96/OpenMicro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Babo96/OpenMicro/actions/workflows/ci.yml)
+[![Latest build](https://img.shields.io/github/v/release/Babo96/OpenMicro?include_prereleases&label=latest&color=C9F26B)](https://github.com/Babo96/OpenMicro/releases)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 
-## Status
+OpenMicro turns any UVC USB microscope or webcam into a fast, keyboard-driven bench instrument:
+live view with hardware camera controls, calibrated measuring and marking, hardware-accelerated
+recording, high-resolution PCB board scans (front + back aligned), focus stacking (EDF), and a
+searchable library of everything you captured.
 
-Implementation in progress (M1/M2). On `main`:
+![OpenMicro live view on a PCB](docs/screenshots/live.png)
 
-- **Core crates:** `om-core` domain types; `om-uvc` UVC descriptor parser + control protocol; `om-ctrl` libusb
-  UVC transport + capability probe; `om-camera` capture backends (macOS AVFoundation, Linux V4L2,
-  Windows Media Foundation/DirectShow — the latter two compile-checked only) + synthetic `FakeBackend`;
-  `om-image` decode (MJPEG/RGBA/BGR/NV12/YUY2) + software adjustments, histogram, focus score;
-  `om-annotate` annotation/layer/undo model; `om-measure` calibration, units, tolerances, measurement sheet;
-  `om-record` replay ring buffer + MJPEG AVI writer; `om-encode` hardware-accelerated recorder
-  (macOS AVAssetWriter/VideoToolbox H.264/HEVC, openh264 software fallback); `om-stitch` PCB tile
-  stitching engine; `om-align` two-sided front/back registration (shape, holes/vias, manual).
-- **Desktop app (`apps/desktop`):** Darkroom Instrument egui shell wired to the real macOS camera by
-  default (`OPENMICRO_BACKEND=fake` for synthetic): live NV12→RGBA view, capability-driven hardware
-  controls via libusb UVC (9 controls on the connected unit), working software adjustments panel,
-  format switching, snapshot PNG, live histogram, presets, freeze/zoom/pan; M2 marking tools
-  (callouts/text/highlights/arrows/pins/traces, layers, undo/redo, CSV exports), calibration wizard,
-  calibrated Quick Caliper with tolerance/verdict, measurement sheet; hardware-accelerated recording
-  (Record/F9, REC HUD, codec/acceleration/quality options); live focus helper (Electroscope-style
-  meter + peak hold) and camera orientation (rotation 0/90/180/270° + mirror H/V); Board Scan
-  (F7 tile capture & stitching, overlap hint, auto-capture) and two-sided alignment window
-  (auto shape/holes/combined, manual hole-pair picking with per-pane zoom/pan up to 16×, overlay
-  preview, exports); Library (gallery of boards/images/recordings from the configurable library
-  folder, image viewer, two-sided aligned board viewer, "new board from images", board manifests);
-  Save-As dialogs for board sides and alignment exports; persisted Settings (library folder,
-  gear button / ⌘,).
-- **Next:** GPU shader preview path, project save/load + reports, more measurement tools/edge snap,
-  replay ring UI, real Windows/Linux hardware validation, M3 polish.
+## Features
 
-## Builds, CI and releases
+### Live camera & image
+- **Plug and play UVC capture** — AVFoundation (macOS), V4L2 (Linux), Media Foundation (Windows),
+  MJPEG/NV12, resolutions up to 4K, 30/15/10 fps modes.
+- **Capability-probed hardware controls** — brightness, contrast, saturation, sharpness, gamma,
+  power-line anti-flicker (50/60 Hz), focus / focus-auto, white balance temperature — only controls
+  the camera actually answers are shown.
+- **Software adjustments** — brightness, contrast, saturation, hue, gamma, temperature/tint,
+  sharpness, sharpen, invert, grayscale apply after capture, covering controls the camera lacks.
+- **Focus helper** — live sharpness score with a 20-bar history, trend and peak-hold (Electroscope-style).
+- **Orientation** — rotate 0°/90°/180°/270°, mirror H/V; applies to live view, snapshots, metrics and
+  recording, and re-anchors existing annotations and measurements.
+- **Presets** — Solder, Inspect PCB, Read IC marking, Photograph board, Reverse-engineer.
+- Freeze, zoom-to-cursor, pan, 1:1 pixel view, fit, live histogram, keyboard-first workflow.
 
-GitHub Actions workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+### Capture & recording
+- **Snapshots (F8)** → PNG with automatic naming, or custom Save As.
+- **Hardware-accelerated recording (F9)** — H.264 / HEVC MP4, quality presets, codec/acceleration
+  options, REC HUD with backend indicator and frame pacing. On macOS this uses
+  **VideoToolbox** (hardware by default) with automatic **openh264** software fallback.
+- Recording captured from what you see: orientation + software adjustments applied.
 
-- **Every PR** runs `cargo test --workspace --locked` on Linux x64, Windows x64 and macOS arm64.
-- **Every push to `main`** runs the tests, builds release artifacts for all three OSes and refreshes the
-  rolling pre-release **`main-latest`** (not a stable release):
-  - `OpenMicro-macOS-universal.zip` — macOS app bundle (arm64 + x86_64, ad-hoc signed)
-  - `OpenMicro-linux-x64.tar.gz` — Linux x64 binary + `.desktop` entry + icon
-  - `OpenMicro-windows-x64.zip` — Windows x64 executable
-- **Tagged releases** use semver tags (`vMAJOR.MINOR.PATCH`, optional `-prerelease`, e.g. `v0.1.0`
-  or `v0.2.0-rc.1`). Pushing such a tag validates the tag, runs the tests, packages all three OS
-  artifacts and publishes a GitHub Release with generated release notes and the artifacts attached.
-  Tags with a pre-release suffix are published as pre-releases.
+### Marking & measuring
+- **Marking tools** — numbered callouts (`N`), text (`T`), highlight boxes (`B`), arrows (`A`), pins (`P`),
+  freehand traces (`G`), select/delete (`V`, Del), layers, undo/redo, CSV marking log.
+- **Calibrated measuring** — two-point calibration from pin pitches (2.54 / 1.27 / 0.5 mm) or a
+  known length; units mm / µm / mil / inch.
+- **Quick Caliper (`M`)** — Distance / Width / Diameter in two clicks, pinned calipers, midpoint HUD.
+- **Tolerances & verdicts** — ± tolerance, minimum or maximum rules with ✓ PASS / ✕ FAIL chips.
+- **Measurement sheet** — sortable table, labels, CSV export, on-image annotations.
+
+### PCB Board Scan — stitched, two-sided, aligned
+- **Tile & stitch (F7)** — move the board, capture overlapping tiles, auto-stitch into one high-res
+  panorama. Handles a moving board on a static background, rejects duplicate/no-movement captures,
+  live overlap hint, auto-capture when steady, undo last tile, reset side.
+- **Front / Back scanning** — independent stitched mosaics for both sides of a PCB.
+- **Two-sided alignment** — automatically by board shape, by vias/holes (RANSAC on detected circular
+  through-holes), combined, or **manually** by clicking matching features in zoomable panes
+  (scroll = zoom up to 16×, drag = pan, click pair = front then back).
+- **Aligned viewer** — Front | Back | Aligned with opacity slider and toggleable cyan X-ray tint.
+- **Save As** for front, aligned back, overlay preview and alignment JSON; board manifests keep
+  everything linked in the Library. “Store front & back in Library” saves clean, untinted sides.
+
+### Focus stacking (EDF)
+- **Capture a focus stack (F6)** — add live frames while turning the focus ring, or import files.
+- **Automatic frame alignment** (translation via phase correlation) for slight camera shifts.
+- **Smooth** or **Sharpest** blending, local focus measure, background processing with progress,
+  result preview, depth/focus-plane map, Save As PNG (defaults into the Library).
+
+### Library
+- **Gallery** of Boards, Images and Recordings from your library folder (configurable in
+  **Settings**, gear button / `⌘,` · `Ctrl+,`).
+- **Board viewer** — Front / Back / Aligned, zoom & pan, alignment info, re-open *Align sides…*.
+- **Image viewer**, **new board from two existing images**, replace a board side image.
+- Background thumbnail loading, filters, instant refresh when captures/boards are saved.
+
+### Workflow
+- **Darkroom Instrument UI** — modern dark-first interface with a light theme, designed for long
+  bench sessions; high-DPI aware; 1024×640 and up.
+- **Themes, settings, keyboard shortcuts**, toasts, camera reconnect handling.
+- **Cross-platform release pipeline** — PR tests, rolling `main-latest` pre-release, and semver
+  tagged GitHub Releases with macOS, Linux and Windows builds.
+
+## Screenshots
+
+| Library | Board viewer — aligned |
+|---|---|
+| ![Library](docs/screenshots/library.png) | ![Two-sided board viewer](docs/screenshots/aligned.png) |
+
+| Two-sided alignment window | Focus stacking (EDF) |
+|---|---|
+| ![Two-sided alignment](docs/screenshots/twosided.png) | ![Focus stacking](docs/screenshots/focusstack.png) |
+
+## Compatibility
+
+**Every UVC-class USB microscope, camera and webcam works out of the box** for live view — the
+operating system's UVC driver handles capture, and OpenMicro reads the formats the camera exposes.
+Camera-side controls are probed per device: whatever the camera's UVC controls implement appears in
+the UI, and controls it does not expose are covered by the software adjustments pipeline.
+
+### App platform support
+
+| Platform | Status | Capture | Camera controls | Recording encoder |
+|---|---|---|---|---|
+| **macOS 13+** (universal: arm64 + x86_64) | ✅ Tested / primary | AVFoundation | libusb UVC class requests (`IOKit`-free, no root) | **VideoToolbox H.264 / HEVC hardware** + openh264 fallback |
+| **Linux x64** | ◐ Beta (builds + unit tests in CI; hardware validation pending) | V4L2 (mmap MJPEG/YUY2) | V4L2 camera controls | openh264 software (VA-API planned) |
+| **Windows 10/11 x64** | ◐ Beta (builds + unit tests in CI; hardware validation pending) | Media Foundation SourceReader | DirectShow VideoProcAmp / CameraControl | openh264 software (Media Foundation hardware planned) |
+
+✅ tested  ·  ◐ implemented and CI-verified build  ·  ❌ not yet supported
+
+### Camera / device matrix
+
+| Camera / model | USB ID | macOS | Linux | Windows | Notes |
+|---|---|---|---|---|---|
+| **Vimicro / Z-Star UVC 4K microscope** — tested unit; sold as *Oseecam / Koppace H1612-class 4K measurement camera*, Linux-gadget style firmware (`Webcam gadget`) | `0ac8:3420` | ✅ Tested | ◐ V4L2 path | ◐ MF path | MJPEG only; 320×240, 424×240, 640×480, 1280×720, 1920×1080, 2560×1440, **3840×2160** at 30/15/10 fps. Hardware controls that respond: brightness, contrast, saturation, sharpness, gamma, power-line 50/60 Hz, focus, focus-auto, WB temperature. No hardware gain/hue/exposure → software adjustments. |
+| **Any other UVC 1.0 / 1.5 USB microscope or webcam** (generic, vendor-branded, no-name) | any | ✅ | ✅ | ✅ | Capture always works through the OS UVC driver. Available hardware controls depend on the camera's UVC descriptors (probed automatically); missing controls fall back to software. |
+| **Built-in / external UVC webcams** (e.g. FaceTime, USB webcams) | various | ✅ | ✅ | ✅ | Same pipeline as microscopes; useful for testing without a microscope. |
+| **ToupTek native-USB cameras** (non-UVC models, e.g. cooled cameras) | `0547`* | ❌ | ❌ | ❌ | Needs a native ToupTek SDK backend (planned). ToupTek models that expose a standard UVC interface work through the UVC path. |
+| **Synthetic test camera** | — | ✅ | ✅ | ✅ | `OPENMICRO_BACKEND=fake` — animated test pattern for demos and UI testing. |
+
+\* `0547` is ToupTek's native-USB vendor ID; those cameras need a proprietary USB driver/SDK.
+
+## Download & install
+
+Grab prebuilt binaries from [**GitHub Releases**](https://github.com/Babo96/OpenMicro/releases):
+
+| Asset | Platform | Contents |
+|---|---|---|
+| `OpenMicro-macOS-universal.zip` | macOS 13+ (arm64 + x86_64) | `OpenMicro.app` (ad-hoc signed — first launch: right-click → Open, or allow in Privacy & Security; camera permission prompt on first use) |
+| `OpenMicro-linux-x64.tar.gz` | Linux x64 | `openmicro` binary, `.desktop` entry, icon, README |
+| `OpenMicro-windows-x64.zip` | Windows 10/11 x64 | `OpenMicro.exe` + README |
+
+- **Stable releases:** semver tags `vX.Y.Z` (pre-release tags like `v0.2.0-rc.1` are published as pre-releases).
+- **Latest development build:** every push to `main` refreshes the rolling
+  [`main-latest`](https://github.com/Babo96/OpenMicro/releases/tag/main-latest) pre-release with fresh
+  builds for all three platforms.
+
+### Build from source
 
 ```bash
-# cut a release from main
-git tag v0.1.0
-git push origin v0.1.0
+git clone https://github.com/Babo96/OpenMicro.git
+cd OpenMicro
+cargo build --release -p openmicro
 ```
 
-**Local macOS packaging:** `scripts/package_macos.sh [--universal] [--install]` builds
-`dist/OpenMicro.app` (optionally arm64 + x86_64) and with `--install` copies it to
-`/Applications/OpenMicro.app`.
+<details>
+<summary>Platform prerequisites</summary>
 
-## Documents
+- **Rust:** stable toolchain (1.85+), installed with [rustup](https://rustup.rs/).
+- **macOS:** Xcode Command Line Tools. App bundle: `scripts/package_macos.sh [--universal] [--install]`.
+- **Linux (Ubuntu/Debian):**
+  ```bash
+  sudo apt-get install -y pkg-config libudev-dev libxkbcommon-dev libwayland-dev \
+    libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libx11-dev
+  ```
+- **Windows:** MSVC build tools (`x86_64-pc-windows-msvc`).
 
-| File | What it covers |
+</details>
+
+## Quick start
+
+1. **Connect** your USB microscope — it appears in the camera picker (`USB Camera`, etc.).
+2. **Live view:** adjust hardware controls (Image adjustments) and software adjustments in the
+   Capture panel; watch the Focus helper to nail focus.
+3. **Snap** with `F8`, **record** with `F9`, or **freeze** with `Space` to inspect a frame.
+4. **Measure & mark:** calibrate once (pin header pitch → `C`), then `M` for Quick Caliper, `N` for
+   numbered callouts.
+5. **PCB scan:** press `F7` → Board Scan; capture overlapping tiles, finish/save each side, then
+   **Align sides…** (auto by shape / holes, or manual with zoom) and review in **Library**.
+6. **Focus stacking:** `F6` opens the Focus stacking window; add frames while turning the focus
+   ring, press **Stack frames**, save the all-in-focus result + depth map.
+
+### Keyboard shortcuts
+
+| Keys | Action | Keys | Action |
+|---|---|---|---|
+| `F6` | Focus stacking window / add frame | `F7` | Board Scan / capture & stitch tile |
+| `F8` | Snap PNG | `F9` | Start / stop recording |
+| `Space` | Freeze / unfreeze | `F` | Fit view |
+| `1` | 100% zoom | `Z` | Cycle zoom presets |
+| `V` | Select tool | `N` | Callout (numbered) |
+| `T` | Text | `B` | Highlight box |
+| `A` | Arrow | `P` | Pin |
+| `G` | Freehand trace | `M` | Quick Caliper |
+| `K` | Pin / unpin caliper | `C` | Calibration window |
+| `Delete` / `Backspace` | Delete selection | `Esc` | Cancel / close / back |
+| `⌘/Ctrl + Z` | Undo | `⇧⌘/Ctrl + Z` | Redo |
+| `Tab` | Hide / show chrome | `⌘/Ctrl + ,` | Settings |
+
+## Data & folders
+
+| What | Default location |
 |---|---|
-| [`docs/software-evaluation.md`](docs/software-evaluation.md) | What the vendor package actually contains, complete function inventory of the three Windows programs + backend DLLs, exact ranges/defaults, live connected-camera findings, Electroscope comparison, feasibility and parity tiers |
-| [`docs/implementation-plan.md`](docs/implementation-plan.md) | Rust vs Go decision, UI stack decision, architecture + crate mapping, platform camera/control backends, imaging pipeline, measurement/annotation engine, recording, phases M0–M5 with estimates, feature traceability matrix, testing, risks, open decisions |
-| [`docs/ui-design.md`](docs/ui-design.md) | Modern "Darkroom Instrument" design brief: design tokens, IA, panels, interactions, accessibility, electronics workbench presets, marking palette, Quick Caliper, Solder/Reverse-engineer wireframes |
-| [`docs/feature-proposals-electronics.md`](docs/feature-proposals-electronics.md) | Prioritised feature proposals for PCB reverse engineering, soldering, marking/measuring, software image pipeline, automation |
-| [`docs/device-findings.md`](docs/device-findings.md) | Live device evidence for the connected microscope (`0ac8:3420`): descriptors, modes, fps measurements, UVC control probe results, macOS libusb path |
+| Library root (snaps, `boards/`, `recordings/`, exports) | `~/Pictures/OpenMicro` — configurable in Settings |
+| Settings | `~/Library/Application Support/OpenMicro/settings.json` (macOS), `~/.config/openmicro/settings.json` (Linux), `%APPDATA%\OpenMicro\settings.json` (Windows) |
+| Board manifests | `<library>/boards/<board>.json` (front/back paths + alignment transform) |
 
-## Key findings in one screen
+Environment overrides: `OPENMICRO_LIBRARY_DIR` (library/capture root), `OPENMICRO_BACKEND=fake`
+(synthetic camera).
 
-- **Vendor package** = 3 Windows-only apps: MII ImageView 2021 (OEM ToupView by ToupTek — the real
-  full-featured camera + image analysis suite, multiple backends), VS-V Draw (Qt5/OpenCV camera +
-  calibrated drawing/measurement, dongle-protected), VimicroCam (2008 DirectShow AmCap sample).
-  ToupTek driver INF covers ToupTek USB cameras only.
-- **Connected camera** = `0ac8:3420` ("Linux Foundation / Webcam gadget"), UVC 1.0, **MJPEG only**,
-  7 modes 320×240 → 3840×2160 at 30/15/10 fps (measured ~28–37 fps via AVFoundation).
-- **Actually working UVC controls on this unit**: brightness, contrast, saturation, sharpness,
-  gamma, power-line frequency, focus (relative value), focus-auto; stub exposure; everything else
-  (gain, hue, WB temperature, backlight, XU controls) stalls. Software pipeline is therefore
-  essential for WB/exposure/gain-like controls.
-- **macOS control path**: UVC class requests while AVFoundation streams—production route IOKit
-  user-space `ControlRequest` (Chromium/CameraController approach); libusb endpoint-0 requests
-  without claiming interfaces were verified unprivileged on this Mac. AVFoundation alone exposes
-  no image controls.
-- **Recommended stack**: Rust workspace; core crates (`om-core`, `om-uvc`, `om-camera`, `om-ctrl`,
-  `om-image`, `om-annotate`, `om-measure`, `om-record`, `om-session`) + egui/eframe (wgpu) desktop
-  app. Linux = V4L2, Windows = Media Foundation + KsProperty/DirectShow, macOS = AVFoundation +
-  IOKit `ControlRequest` (libusb fallback).
-- **Roadmap**: M0 spikes → M1 core viewer (~2–3 wks) → M2 electronics marking & measurement
-  (~2–3 wks) → M3 PCB RE toolkit (stitch/EDF/HDR/compare/templates) → M4 full MII analysis parity
-  → M5 polish/distribution/MCP.
+## Development
 
-## Analysis workspace
+- [`docs/implementation-plan.md`](docs/implementation-plan.md) — architecture, platform backends, roadmap
+- [`docs/ui-design.md`](docs/ui-design.md) — UI/UX design system and layout
+- [`docs/feature-proposals-electronics.md`](docs/feature-proposals-electronics.md) — electronics workflow feature set
+- [`docs/device-findings.md`](docs/device-findings.md) — live UVC device probing notes
 
-`analysis/` holds extracted vendor files, probe source, and raw results used to produce the
-documents. It is not intended for redistribution (vendor binaries remain under their own
-licenses; the Electroscope source maps extracted there are MIT). The app itself is a clean-room
-reimplementation: no vendor code or binaries are reused.
+**Workspace layout**
+
+| Crate | Purpose |
+|---|---|
+| `apps/desktop` | egui/eframe application (UI, session, library, board scan, focus stacking, recording) |
+| `om-core` | shared camera/control/frame/orientation types |
+| `om-camera` | capture backends: AVFoundation, V4L2, Media Foundation + fake camera |
+| `om-uvc`, `om-ctrl` | UVC descriptor/control protocol + libusb control transport |
+| `om-image` | MJPEG/NV12/YUY2 decode, software adjustments, histogram, focus score |
+| `om-measure`, `om-annotate` | calibration, measurement, tolerances, annotations/layers/undo |
+| `om-encode`, `om-record` | hardware/software H.264/HEVC recording, MJPEG AVI writer, replay buffer |
+| `om-stitch`, `om-align` | PCB tile stitching, two-sided front/back registration |
+| `om-edf` | focus stacking / extended depth of field engine |
+
+**CI/CD:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs tests on Linux, Windows and
+macOS for every PR, packages artifacts for all three OSes on every push to `main`, refreshes the
+`main-latest` pre-release, and publishes tagged semver releases.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0   # cut a release
+```

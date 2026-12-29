@@ -267,7 +267,8 @@ mod tests {
 
     #[test]
     fn normalize_library_root_input() {
-        let home = PathBuf::from("/home/tester");
+        // Use platform-absolute temp paths so the test is valid on Windows too.
+        let home = std::env::temp_dir().join("om-settings-home");
         let default = home.join("Pictures").join("OpenMicro");
         // Empty -> None (default).
         assert_eq!(
@@ -283,9 +284,13 @@ mod tests {
             normalize_library_root(default.to_str().unwrap(), &default, Some(&home)).unwrap(),
             None
         );
+        let trailing = format!(
+            "{}{}",
+            default.display(),
+            std::path::MAIN_SEPARATOR
+        );
         assert_eq!(
-            normalize_library_root(&format!("{}/", default.display()), &default, Some(&home))
-                .unwrap(),
+            normalize_library_root(&trailing, &default, Some(&home)).unwrap(),
             None
         );
         // ~ expansion and absolute custom path.
@@ -297,9 +302,11 @@ mod tests {
             normalize_library_root("~", &default, Some(&home)).unwrap(),
             Some(home.clone())
         );
+        let custom = std::env::temp_dir().join("om-custom-library");
         assert_eq!(
-            normalize_library_root("  /data/library  ", &default, Some(&home)).unwrap(),
-            Some(PathBuf::from("/data/library"))
+            normalize_library_root(&format!("  {}  ", custom.display()), &default, Some(&home))
+                .unwrap(),
+            Some(custom)
         );
         // Relative paths rejected.
         assert!(normalize_library_root("relative/path", &default, Some(&home)).is_err());
