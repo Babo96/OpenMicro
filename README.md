@@ -129,6 +129,7 @@ the UI, and controls it does not expose are covered by the software adjustments 
 |---|---|---|---|---|
 | **macOS 13+** (universal: arm64 + x86_64) | ✅ Tested / primary | AVFoundation | libusb UVC class requests (`IOKit`-free, no root) | **VideoToolbox H.264 / HEVC hardware** + openh264 fallback |
 | **Linux x64** | ◐ Beta (builds + unit tests in CI; hardware validation pending) | V4L2 (mmap MJPEG/YUY2) | V4L2 camera controls | openh264 software (VA-API planned) |
+| **Linux ARM64** (Raspberry Pi 3/4/5, Zero 2 W — 64-bit Raspberry Pi OS) | ◐ Beta (native ARM64 build + unit tests in CI; hardware validation pending) | V4L2 (mmap MJPEG/YUY2) | V4L2 camera controls | openh264 software (CPU-heavy on a Pi; hardware encode planned) |
 | **Windows 10/11 x64** | ◐ Beta (builds + unit tests in CI; hardware validation pending) | Media Foundation SourceReader | DirectShow VideoProcAmp / CameraControl | openh264 software (Media Foundation hardware planned) |
 
 ✅ tested  ·  ◐ implemented and CI-verified build  ·  ❌ not yet supported
@@ -153,12 +154,19 @@ Grab prebuilt binaries from [**GitHub Releases**](https://github.com/Babo96/Open
 |---|---|---|
 | `OpenMicro-macOS-universal.zip` | macOS 13+ (arm64 + x86_64) | `OpenMicro.app` (ad-hoc signed — first launch: right-click → Open, or allow in Privacy & Security; camera permission prompt on first use) |
 | `OpenMicro-linux-x64.tar.gz` | Linux x64 | `openmicro` binary, `.desktop` entry, icon, README |
+| `OpenMicro-linux-arm64.tar.gz` | Linux ARM64 (64-bit Raspberry Pi OS, Debian 12+, other ARM64 Linux) | `openmicro` binary, `.desktop` entry, icon, README with Raspberry Pi setup notes |
 | `OpenMicro-windows-x64.zip` | Windows 10/11 x64 | `OpenMicro.exe` + README |
 
 - **Stable releases:** semver tags `vX.Y.Z` (pre-release tags like `v0.2.0-rc.1` are published as pre-releases).
 - **Latest development build:** every push to `main` refreshes the rolling
   [`main-latest`](https://github.com/Babo96/OpenMicro/releases/tag/main-latest) pre-release with fresh
-  builds for all three platforms.
+  builds for macOS, Linux x64, Linux ARM64 and Windows.
+
+**Raspberry Pi:** use a **64-bit** Raspberry Pi OS desktop session (Bookworm or newer) on a Pi 3, 4,
+5 or Zero 2 W and download `OpenMicro-linux-arm64.tar.gz`. Add your user to the `video` group for
+camera access (`sudo usermod -aG video "$USER"`, then log out/in). Minimal installs may need runtime
+libraries — see the README inside the archive. Software H.264 recording is CPU-heavy on a Pi; use
+lower resolutions/frame rates or shorter clips.
 
 ### Build from source
 

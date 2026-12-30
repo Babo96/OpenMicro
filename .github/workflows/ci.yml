@@ -20,7 +20,8 @@ env:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Tests: every PR, every push to main and every tag, on all three OSes.
+  # Tests: every PR, every push to main and every tag, on all supported
+  # platforms (Linux x64 + ARM64, Windows x64, macOS x64).
   # ---------------------------------------------------------------------------
   test:
     name: Test (${{ matrix.name }})
@@ -30,6 +31,8 @@ jobs:
         include:
           - name: linux-x64
             os: ubuntu-22.04
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
           - name: windows-x64
             os: windows-latest
           - name: macos-intel
@@ -61,7 +64,8 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Packages: build release artifacts for main pushes and tags (not PRs).
-  # Artifacts: macOS universal .app zip, Linux x64 tar.gz, Windows x64 zip.
+  # Artifacts: macOS universal .app zip, Linux x64 + ARM64 (Raspberry Pi)
+  # tar.gz, Windows x64 zip.
   # ---------------------------------------------------------------------------
   package:
     name: Package (${{ matrix.name }})
@@ -77,6 +81,9 @@ jobs:
           - name: linux-x64
             os: ubuntu-22.04
             artifact: OpenMicro-linux-x64.tar.gz
+          - name: linux-arm64
+            os: ubuntu-22.04-arm
+            artifact: OpenMicro-linux-arm64.tar.gz
           - name: windows-x64
             os: windows-latest
             artifact: OpenMicro-windows-x64.zip
@@ -118,12 +125,14 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo build --release --locked -p openmicro
-          mkdir -p artifacts "dist/OpenMicro-linux-x64"
-          cp target/release/openmicro dist/OpenMicro-linux-x64/openmicro
-          cp packaging/linux/OpenMicro.desktop dist/OpenMicro-linux-x64/
-          cp packaging/linux/openmicro.png dist/OpenMicro-linux-x64/
-          cp packaging/linux/README.txt dist/OpenMicro-linux-x64/
-          tar -C dist -czf "artifacts/${ARTIFACT}" OpenMicro-linux-x64
+          DIR="${ARTIFACT%.tar.gz}"
+          mkdir -p artifacts "dist/${DIR}"
+          cp target/release/openmicro "dist/${DIR}/openmicro"
+          cp packaging/linux/OpenMicro.desktop "dist/${DIR}/"
+          cp packaging/linux/openmicro.png "dist/${DIR}/"
+          cp packaging/linux/README.txt "dist/${DIR}/"
+          file "dist/${DIR}/openmicro" || true
+          tar -C dist -czf "artifacts/${ARTIFACT}" "${DIR}"
           ls -lh "artifacts/${ARTIFACT}"
         env:
           ARTIFACT: ${{ matrix.artifact }}
@@ -181,6 +190,7 @@ jobs:
           Assets:
           - \`OpenMicro-macOS-universal.zip\` — macOS app bundle (arm64 + x86_64, ad-hoc signed)
           - \`OpenMicro-linux-x64.tar.gz\` — Linux x64 binary + desktop entry + icon
+          - \`OpenMicro-linux-arm64.tar.gz\` — Linux ARM64 binary for Raspberry Pi (64-bit Raspberry Pi OS) + desktop entry + icon
           - \`OpenMicro-windows-x64.zip\` — Windows x64 executable
           EOF
           gh release delete main-latest --cleanup-tag --yes || true
