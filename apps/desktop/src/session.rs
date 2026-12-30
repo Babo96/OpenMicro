@@ -1624,7 +1624,19 @@ mod tests {
         );
         assert_eq!(info.backend, "openh264");
         assert!(!info.hardware);
-        poll_for(&mut session, Duration::from_millis(1500));
+        // Wait until at least 12 frames have been paced/pushed (up to 5 s) instead
+        // of a fixed wall-clock sleep: under heavy CI load the fake stream or
+        // software encoder can briefly lag and deliver fewer frames.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5)
+            && session
+                .recording()
+                .map(|r| r.frames_pushed)
+                .unwrap_or(0)
+                < 12
+        {
+            poll_for(&mut session, Duration::from_millis(50));
+        }
         let summary = session.stop_recording().expect("finalise software recording");
         let _ = session.take_last_summary();
         eprintln!(
